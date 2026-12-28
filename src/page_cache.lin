@@ -1,0 +1,440 @@
+//! Bounded 4 KiB / 8 KiB Clock (second-chance) Page Cache with flat contiguous backing
+//! memory, Pin/Unpin reference counting, dirty-page tracking, and thread-safe concurrency.
+
+/// Handle returned by `FetchPage` / `NewPage` referencing a pinned buffer pool frame.
+pub struct PageHandle {
+	pub pageId: I64
+	pub frameId: I64
+}
+
+/// Snapshot of runtime counters for `PageCache`.
+pub struct PageCacheStats {
+	pub hits: I64
+	pub misses: I64
+	pub evictions: I64
+	pub flushes: I64
+	pub pinnedFrames: I64
+	pub dirtyFrames: I64
+	pub usedFrames: I64
+	pub capacity: I64
+}
+
+struct PageCacheState[P] {
+	io: P
+	pageSize: I64
+	capacity: I64
+	/// Flat contiguous byte array of size `capacity * pageSize` (zero per-page GC objects).
+	poolData: List[U8]
+	/// Reusable scratch buffer of size `pageSize` for zero-alloc `PageIo.ReadPageInto`.
+	ioScratch: List[U8]
+	pageIds: List[I64]
+	pinCounts: List[I64]
+	dirty: List[Bool]
+	refBits: List[Bool]
+	pageTable: Map[I64, I64]
+	clockHand: I64
+	nextPageId: I64
+	hits: I64
+	misses: I64
+	evictions: I64
+	flushes: I64
+}
+
+/// Bounded fixed-page Clock buffer pool parameterized over any `PageIo` implementation.
+pub struct PageCache[P] {
+	state: ^PageCacheState[P]
+	lock: KitLock
+}
+
+fun FindVictimClock[P](st: ^PageCacheState[P]) -> I64 ! StorageError {
+	let cap = (*st).capacity
+	// First check for any completely empty slot starting at clockHand.
+	var scanned: I64 = 0
+	for scanned < cap {
+		let idx = (*st).clockHand
+		(*st).clockHand = (idx + 1) % cap
+		if (*st).pageIds[idx] < 0 {
+			return .Ok(idx)
+		}
+		scanned += 1
+	}
+	// Clock second-chance sweep: at most 2 full passes to clear refBits and pick an unpinned frame.
+	scanned = 0
+	let maxSteps = cap * 2
+	for scanned < maxSteps {
+		let idx = (*st).clockHand
+		(*st).clockHand = (idx + 1) % cap
+		if (*st).pinCounts[idx] == 0 {
+			if (*st).refBits[idx] {
+				(*st).refBits[idx] = false
+			} else {
+				return .Ok(idx)
+			}
+		}
+		scanned += 1
+	}
+	.Err(StorageError.New(.PoolExhausted, "all buffer pool frames are pinned"))
+}
+
+fun FlushFrameLocked[P](st: ^PageCacheState[P], frameId: I64) -> Unit ! StorageError where P: PageIo {
+	let pid = (*st).pageIds[frameId]
+	if pid < 0 || !(*st).dirty[frameId] {
+		return .Ok(.())
+	}
+	let ps = (*st).pageSize
+	let off = frameId * ps
+	if (*st).poolData.Len() - off < ps {
+		return .Err(StorageError.New(.OutOfRange, "frame offset out of range"))
+	}
+	let slice = (*st).poolData.AsSlice()[off..off + ps]
+	try (*st).io.WritePage(pid, slice)
+	(*st).dirty[frameId] = false
+	(*st).flushes += 1
+	.Ok(.())
+}
+
+def[P] PageCache[P] where P: PageIo {
+	/// Creates a bounded Clock buffer pool with `capacity` frames backed by `io`.
+	pub fun New(io: P, capacity: I64) -> PageCache[P] ! StorageError {
+		let ps = io.PageSize()
+		try ValidatePageSize(ps)
+		if capacity <= 0 || capacity > MAX_POOL_FRAMES {
+			return .Err(StorageError.New(.InvalidInput, "PageCache capacity out of range"))
+		}
+		let totalBytes = capacity * ps
+		if totalBytes / ps != capacity {
+			return .Err(StorageError.New(.LimitExceeded, "PageCache byte size overflow"))
+		}
+		let poolData = List[U8].WithCapacity(totalBytes)
+		EnsureListLen(poolData, totalBytes)
+		let ioScratch = List[U8].WithCapacity(ps)
+		EnsureListLen(ioScratch, ps)
+
+		let pageIds = List[I64].WithCapacity(capacity)
+		let pinCounts = List[I64].WithCapacity(capacity)
+		let dirty = List[Bool].WithCapacity(capacity)
+		let refBits = List[Bool].WithCapacity(capacity)
+		var i: I64 = 0
+		for i < capacity {
+			pageIds.Push(-1)
+			pinCounts.Push(0)
+			dirty.Push(false)
+			refBits.Push(false)
+			i += 1
+		}
+		let initialPages = io.PageCount()
+		.Ok(PageCache[P]{
+			state: box PageCacheState[P]{
+				io: io
+				pageSize: ps
+				capacity: capacity
+				poolData: poolData
+				ioScratch: ioScratch
+				pageIds: pageIds
+				pinCounts: pinCounts
+				dirty: dirty
+				refBits: refBits
+				pageTable: [:]
+				clockHand: 0
+				nextPageId: initialPages
+				hits: 0
+				misses: 0
+				evictions: 0
+				flushes: 0
+			}
+			lock: KitLock.New()
+		})
+	}
+
+	/// Returns the configured page size in bytes.
+	pub fun PageSize(self) -> I64 {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).pageSize
+	}
+
+	/// Allocates a new zeroed page, pins it in the pool, marks it dirty, and returns its handle.
+	pub fun NewPage(self) -> PageHandle ! StorageError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		let victim = try FindVictimClock[P](st)
+		let oldPid = (*st).pageIds[victim]
+		if oldPid >= 0 {
+			try FlushFrameLocked[P](st, victim)
+			_ = (*st).pageTable.Delete(oldPid)
+			(*st).evictions += 1
+		}
+		let pid = (*st).nextPageId
+		(*st).nextPageId = pid + 1
+		let ps = (*st).pageSize
+		ZeroListRange((*st).poolData, victim * ps, ps)
+		(*st).pageIds[victim] = pid
+		(*st).pinCounts[victim] = 1
+		(*st).dirty[victim] = true
+		(*st).refBits[victim] = true
+		(*st).pageTable.Set(pid, victim)
+		.Ok(PageHandle{ pageId: pid; frameId: victim })
+	}
+
+	/// Fetches `pageId` into the buffer pool, pins it (`pinCount += 1`), and returns its handle.
+	///
+	/// On a cache hit, performs zero heap allocations and sets the Clock second-chance bit.
+	pub fun FetchPage(self, pageId: I64) -> PageHandle ! StorageError {
+		if pageId < 0 {
+			return .Err(StorageError.New(.OutOfRange, "negative pageId"))
+		}
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		if let .Some(frameId) = (*st).pageTable.Get(pageId) {
+			(*st).pinCounts[frameId] = (*st).pinCounts[frameId] + 1
+			(*st).refBits[frameId] = true
+			(*st).hits += 1
+			return .Ok(PageHandle{ pageId: pageId; frameId: frameId })
+		}
+		(*st).misses += 1
+		let victim = try FindVictimClock[P](st)
+		let oldPid = (*st).pageIds[victim]
+		if oldPid >= 0 {
+			try FlushFrameLocked[P](st, victim)
+			_ = (*st).pageTable.Delete(oldPid)
+			(*st).pageIds[victim] = -1
+			(*st).evictions += 1
+		}
+		let ps = (*st).pageSize
+		try (*st).io.ReadPageInto(pageId, (*st).ioScratch)
+		CopySliceIntoList((*st).poolData, victim * ps, (*st).ioScratch.AsSlice(), 0, ps)
+		(*st).pageIds[victim] = pageId
+		(*st).pinCounts[victim] = 1
+		(*st).dirty[victim] = false
+		(*st).refBits[victim] = true
+		(*st).pageTable.Set(pageId, victim)
+		if pageId + 1 > (*st).nextPageId {
+			(*st).nextPageId = pageId + 1
+		}
+		.Ok(PageHandle{ pageId: pageId; frameId: victim })
+	}
+
+	/// Fast zero-allocation read of `pageId` into caller-supplied `dst` (hits pool or loads from `io`).
+	pub fun FetchPageReadInto(self, pageId: I64, dst: List[U8]) -> Unit ! StorageError {
+		if pageId < 0 {
+			return .Err(StorageError.New(.OutOfRange, "negative pageId"))
+		}
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		let ps = (*st).pageSize
+		if let .Some(frameId) = (*st).pageTable.Get(pageId) {
+			(*st).refBits[frameId] = true
+			(*st).hits += 1
+			EnsureListLen(dst, ps)
+			CopySliceIntoList(dst, 0, (*st).poolData.AsSlice(), frameId * ps, ps)
+			return .Ok(.())
+		}
+		(*st).misses += 1
+		let victim = try FindVictimClock[P](st)
+		let oldPid = (*st).pageIds[victim]
+		if oldPid >= 0 {
+			try FlushFrameLocked[P](st, victim)
+			_ = (*st).pageTable.Delete(oldPid)
+			(*st).pageIds[victim] = -1
+			(*st).evictions += 1
+		}
+		try (*st).io.ReadPageInto(pageId, (*st).ioScratch)
+		CopySliceIntoList((*st).poolData, victim * ps, (*st).ioScratch.AsSlice(), 0, ps)
+		(*st).pageIds[victim] = pageId
+		(*st).pinCounts[victim] = 0
+		(*st).dirty[victim] = false
+		(*st).refBits[victim] = true
+		(*st).pageTable.Set(pageId, victim)
+		EnsureListLen(dst, ps)
+		CopySliceIntoList(dst, 0, (*st).poolData.AsSlice(), victim * ps, ps)
+		.Ok(.())
+	}
+
+	/// Copies the entire page stored in pinned `frameId` into `dst`.
+	pub fun ReadFrameInto(self, frameId: I64, dst: List[U8]) -> Unit ! StorageError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		if frameId < 0 || frameId >= (*st).capacity || (*st).pageIds[frameId] < 0 {
+			return .Err(StorageError.New(.OutOfRange, "invalid frameId"))
+		}
+		let ps = (*st).pageSize
+		EnsureListLen(dst, ps)
+		CopySliceIntoList(dst, 0, (*st).poolData.AsSlice(), frameId * ps, ps)
+		.Ok(.())
+	}
+
+	/// Copies `length` bytes from `frameId` starting at in-page `offset` into `dst`.
+	pub fun ReadFrameAt(self, frameId: I64, offset: I64, dst: List[U8], length: I64) -> Unit ! StorageError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		let ps = (*st).pageSize
+		if frameId < 0 || frameId >= (*st).capacity || (*st).pageIds[frameId] < 0 {
+			return .Err(StorageError.New(.OutOfRange, "invalid frameId"))
+		}
+		if offset < 0 || length < 0 || offset > ps || ps - offset < length {
+			return .Err(StorageError.New(.OutOfRange, "in-page read range exceeds pageSize"))
+		}
+		EnsureListLen(dst, length)
+		CopySliceIntoList(dst, 0, (*st).poolData.AsSlice(), frameId * ps + offset, length)
+		.Ok(.())
+	}
+
+	/// Overwrites the full page in `frameId` from `src` and marks the frame dirty.
+	pub fun WriteFrame(self, frameId: I64, src: Slice[U8]) -> Unit ! StorageError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		let ps = (*st).pageSize
+		if frameId < 0 || frameId >= (*st).capacity || (*st).pageIds[frameId] < 0 {
+			return .Err(StorageError.New(.OutOfRange, "invalid frameId"))
+		}
+		if (*st).pinCounts[frameId] <= 0 {
+			return .Err(StorageError.New(.InvalidInput, "cannot write to unpinned frame"))
+		}
+		if src.Len() != ps {
+			return .Err(StorageError.New(.InvalidInput, "WriteFrame src length != pageSize"))
+		}
+		CopySliceIntoList((*st).poolData, frameId * ps, src, 0, ps)
+		(*st).dirty[frameId] = true
+		(*st).refBits[frameId] = true
+		.Ok(.())
+	}
+
+	/// Writes `src` into `frameId` at in-page `offset` (overflow-safe subtraction check) and marks dirty.
+	pub fun WriteFrameAt(self, frameId: I64, offset: I64, src: Slice[U8]) -> Unit ! StorageError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		let ps = (*st).pageSize
+		if frameId < 0 || frameId >= (*st).capacity || (*st).pageIds[frameId] < 0 {
+			return .Err(StorageError.New(.OutOfRange, "invalid frameId"))
+		}
+		if (*st).pinCounts[frameId] <= 0 {
+			return .Err(StorageError.New(.InvalidInput, "cannot write to unpinned frame"))
+		}
+		let n = src.Len()
+		if offset < 0 || offset > ps || ps - offset < n {
+			return .Err(StorageError.New(.OutOfRange, "in-page write range exceeds pageSize"))
+		}
+		CopySliceIntoList((*st).poolData, frameId * ps + offset, src, 0, n)
+		(*st).dirty[frameId] = true
+		(*st).refBits[frameId] = true
+		.Ok(.())
+	}
+
+	/// Decrements the pin count for `pageId` and optionally marks it dirty.
+	pub fun Unpin(self, pageId: I64, isDirty: Bool) -> Unit ! StorageError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		let frameId = match (*st).pageTable.Get(pageId) {
+			.Some(fid) => fid
+			.None => return .Err(StorageError.New(.NotFound, "page not resident in pool"))
+		}
+		let cur = (*st).pinCounts[frameId]
+		if cur <= 0 {
+			return .Err(StorageError.New(.InvalidInput, "page pinCount already zero"))
+		}
+		(*st).pinCounts[frameId] = cur - 1
+		if isDirty {
+			(*st).dirty[frameId] = true
+		}
+		.Ok(.())
+	}
+
+	/// Flushes `pageId` to underlying `PageIo` if currently resident and dirty.
+	pub fun FlushPage(self, pageId: I64) -> Unit ! StorageError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		if let .Some(frameId) = (*st).pageTable.Get(pageId) {
+			try FlushFrameLocked[P](st, frameId)
+		}
+		.Ok(.())
+	}
+
+	/// Flushes all dirty resident frames to underlying `PageIo` and invokes `io.Sync()`.
+	pub fun FlushAll(self) -> Unit ! StorageError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		var i: I64 = 0
+		for i < (*st).capacity {
+			if (*st).pageIds[i] >= 0 && (*st).dirty[i] {
+				try FlushFrameLocked[P](st, i)
+			}
+			i += 1
+		}
+		try (*st).io.Sync()
+		.Ok(.())
+	}
+
+	/// Evicts one unpinned resident page using the Clock policy (flushing it first if dirty).
+	/// Returns `.Ok(.Some(evictedPageId))`, or `.Ok(.None)` if no unpinned page is resident.
+	pub fun Evict(self) -> ?I64 ! StorageError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		let cap = (*st).capacity
+		var scanned: I64 = 0
+		let maxSteps = cap * 2
+		for scanned < maxSteps {
+			let idx = (*st).clockHand
+			(*st).clockHand = (idx + 1) % cap
+			let pid = (*st).pageIds[idx]
+			if pid >= 0 && (*st).pinCounts[idx] == 0 {
+				if (*st).refBits[idx] {
+					(*st).refBits[idx] = false
+				} else {
+					try FlushFrameLocked[P](st, idx)
+					_ = (*st).pageTable.Delete(pid)
+					(*st).pageIds[idx] = -1
+					(*st).dirty[idx] = false
+					(*st).refBits[idx] = false
+					(*st).evictions += 1
+					return .Ok(.Some(pid))
+				}
+			}
+			scanned += 1
+		}
+		.Ok(.None)
+	}
+
+	/// Returns a thread-safe snapshot of cache statistics.
+	pub fun Stats(self) -> PageCacheStats {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		var pinned: I64 = 0
+		var dirtyCnt: I64 = 0
+		var used: I64 = 0
+		var i: I64 = 0
+		for i < (*st).capacity {
+			if (*st).pageIds[i] >= 0 {
+				used += 1
+				if (*st).pinCounts[i] > 0 {
+					pinned += 1
+				}
+				if (*st).dirty[i] {
+					dirtyCnt += 1
+				}
+			}
+			i += 1
+		}
+		PageCacheStats{
+			hits: (*st).hits
+			misses: (*st).misses
+			evictions: (*st).evictions
+			flushes: (*st).flushes
+			pinnedFrames: pinned
+			dirtyFrames: dirtyCnt
+			usedFrames: used
+			capacity: (*st).capacity
+		}
+	}
+}

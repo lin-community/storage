@@ -1,0 +1,147 @@
+//! Shared error types, page constants, and overflow-safe binary helpers for `storage-kit`.
+
+/// Standard 4 KiB database page size.
+pub const PAGE_SIZE_4K: I64 = 4096
+
+/// Standard 8 KiB database page size (PostgreSQL compatible).
+pub const PAGE_SIZE_8K: I64 = 8192
+
+/// Minimum supported page size in bytes.
+pub const MIN_PAGE_SIZE: I64 = 512
+
+/// Maximum supported page size in bytes (64 KiB, guards against OOM bombs).
+pub const MAX_PAGE_SIZE: I64 = 65536
+
+/// Maximum bounded page cache frame capacity.
+pub const MAX_POOL_FRAMES: I64 = 1_048_576
+
+/// Default maximum payload length for a single WAL record (16 MiB).
+pub const DEFAULT_MAX_WAL_RECORD_BYTES: I64 = 16_777_216
+
+/// Default maximum key or value size inside an immutable segment (16 MiB).
+pub const DEFAULT_MAX_SEGMENT_ENTRY_BYTES: I64 = 16_777_216
+
+/// Default sparse index stride (one index entry every 16 records).
+pub const DEFAULT_SEGMENT_INDEX_INTERVAL: I64 = 16
+
+/// Structured error categories returned across all `storage-kit` subsystems.
+pub enum StorageErrorKind {
+	InvalidInput
+	OutOfRange
+	Io
+	Corrupt
+	LimitExceeded
+	PoolExhausted
+	NotFound
+	Closed
+}
+
+def StorageErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidInput => "invalid_input"
+			.OutOfRange => "out_of_range"
+			.Io => "io"
+			.Corrupt => "corrupt"
+			.LimitExceeded => "limit_exceeded"
+			.PoolExhausted => "pool_exhausted"
+			.NotFound => "not_found"
+			.Closed => "closed"
+		}
+	}
+}
+
+/// Structured storage error carrying a machine-checkable `kind` and human-readable `message`.
+pub struct StorageError {
+	pub kind: StorageErrorKind
+	pub message: String
+}
+
+def StorageError {
+	pub fun New(kind: StorageErrorKind, message: String) -> StorageError {
+		StorageError{ kind: kind; message: message }
+	}
+}
+
+def StorageError: ToString {
+	pub fun ToString(self) -> String {
+		"storage-kit: " + self.kind.ToString() + ": " + self.message
+	}
+}
+
+/// Validates that `pageSize` is a power of two within `[MIN_PAGE_SIZE, MAX_PAGE_SIZE]`.
+pub fun ValidatePageSize(pageSize: I64) -> Unit ! StorageError {
+	if pageSize < MIN_PAGE_SIZE || pageSize > MAX_PAGE_SIZE {
+		return .Err(StorageError.New(.InvalidInput, "pageSize out of range [512, 65536]"))
+	}
+	if (pageSize & pageSize - 1) != 0 {
+		return .Err(StorageError.New(.InvalidInput, "pageSize must be a power of two"))
+	}
+	.Ok(.())
+}
+
+/// Returns `true` if `s` contains an embedded NUL byte (`0x00`).
+pub fun PathHasNul(s: String) -> Bool {
+	let n = s.Len()
+	var i: I64 = 0
+	for i < n {
+		if s.ByteAt(i) == 0u8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+/// Reads a little-endian `U32` from `data` at `off`. Caller must ensure `off >= 0 && data.Len() - off >= 4`.
+@NoGC
+pub fun ReadU32LE(data: Slice[U8], off: I64) -> U32 {
+	(data[off] as U32) | ((data[off + 1] as U32) << 8u32) | ((data[off + 2] as U32) << 16u32) |
+		((data[off + 3] as U32) << 24u32)
+}
+
+/// Reads a little-endian `U64` from `data` at `off`. Caller must ensure `off >= 0 && data.Len() - off >= 8`.
+@NoGC
+pub fun ReadU64LE(data: Slice[U8], off: I64) -> U64 {
+	let lo = ReadU32LE(data, off) as U64
+	let hi = ReadU32LE(data, off + 4) as U64
+	lo | (hi << 32u64)
+}
+
+/// Appends a little-endian `U32` to `dst`.
+pub fun AppendU32LE(dst: List[U8], v: U32) {
+	dst.Push((v & 0xFFu32) as U8)
+	dst.Push(((v >> 8u32) & 0xFFu32) as U8)
+	dst.Push(((v >> 16u32) & 0xFFu32) as U8)
+	dst.Push(((v >> 24u32) & 0xFFu32) as U8)
+}
+
+/// Appends a little-endian `U64` to `dst`.
+pub fun AppendU64LE(dst: List[U8], v: U64) {
+	AppendU32LE(dst, (v & 0xFFFFFFFFu64) as U32)
+	AppendU32LE(dst, ((v >> 32u64) & 0xFFFFFFFFu64) as U32)
+}
+
+/// Lexicographically compares two byte slices (`< 0`, `0`, `> 0`).
+@NoGC
+pub fun CompareBytes(a: Slice[U8], b: Slice[U8]) -> I64 {
+	let na = a.Len()
+	let nb = b.Len()
+	let minLen = if na < nb { na } else { nb }
+	var i: I64 = 0
+	for i < minLen {
+		let ba = a[i]
+		let bb = b[i]
+		if ba != bb {
+			return if ba < bb { -1 } else { 1 }
+		}
+		i += 1
+	}
+	if na < nb {
+		-1
+	} else if na > nb {
+		1
+	} else {
+		0
+	}
+}

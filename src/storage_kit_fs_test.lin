@@ -1,0 +1,183 @@
+//! Filesystem persistence and crash-recovery restart tests (`FilePageIo` + `WalWriter`).
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_FS)
+
+import std.fs
+import std.testing
+
+@Test
+pub fun TestFilePageIoPersistenceReopenAndTruncate(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let path = dir + "/data.pages"
+
+	// Reject NUL path.
+	match FilePageIo.Open(dir + "/bad\0name", PAGE_SIZE_4K) {
+		.Ok(_) => t.Fail("expected InvalidInput for NUL path")
+		.Err(e) => t.Assert(e.kind == .InvalidInput, "expected InvalidInput")
+	}
+
+	// Open, write 4 pages via PageCache, flush, close.
+	let fio1 = match FilePageIo.Open(path, PAGE_SIZE_4K) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let pool1 = match PageCache.New(fio1, 2) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var i: I64 = 0
+	for i < 4 {
+		let h = match pool1.NewPage() {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		let tag = "DISK-PAGE-" + i.ToString()
+		_ = pool1.WriteFrameAt(h.frameId, 0, tag.Bytes())
+		_ = pool1.WriteFrameAt(h.frameId, PAGE_SIZE_4K - 4, "END!".Bytes())
+		_ = pool1.Unpin(h.pageId, true)
+		i += 1
+	}
+	match pool1.FlushAll() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	_ = fio1.Close()
+
+	// Reopen from disk and verify every page survived restart.
+	let fio2 = match FilePageIo.Open(path, PAGE_SIZE_4K) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(fio2.PageCount(), 4)
+	let buf = List[U8].WithCapacity(PAGE_SIZE_4K)
+	i = 0
+	for i < 4 {
+		match fio2.ReadPageInto(i, buf) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail(e.ToString())
+		}
+		let expect = "DISK-PAGE-" + i.ToString()
+		t.Equal(String.FromBytes(buf.AsSlice()[0..expect.Len()]), expect)
+		t.Equal(String.FromBytes(buf.AsSlice()[PAGE_SIZE_4K - 4..PAGE_SIZE_4K]), "END!")
+		i += 1
+	}
+
+	// Truncate to 2 pages, close, reopen and verify pageCount == 2 and pages 0..1 intact.
+	match fio2.Truncate(2) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	_ = fio2.Close()
+
+	let fio3 = match FilePageIo.Open(path, PAGE_SIZE_4K) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(fio3.PageCount(), 2)
+	_ = fio3.ReadPageInto(1, buf)
+	t.Equal(String.FromBytes(buf.AsSlice()[0..11]), "DISK-PAGE-1")
+	_ = fio3.Close()
+}
+
+@Test
+pub fun TestWalWriterCrashTornTailRecoveryAndResume(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let walPath = dir + "/engine.wal"
+
+	// 1. Write 3 records (1 single + 2 batch) and close cleanly.
+	let w1 = match WalWriter.Open(walPath, DEFAULT_MAX_WAL_RECORD_BYTES) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let lsn1 = match w1.Append("tx-1-commit".Bytes()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(lsn1 as I64, 1)
+	let batch: List[List[U8]] = [BytesOf("tx-2-commit"), BytesOf("tx-3-commit")]
+	let lsn3 = match w1.AppendBatch(batch, true) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(lsn3 as I64, 3)
+	let cleanLen = w1.BytesWritten()
+	_ = w1.Close()
+
+	// 2. Simulate power-loss crash by appending 13 partial/torn bytes to the WAL file.
+	let rawBefore = match fs.ReadBytes(walPath) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(rawBefore.Len(), cleanLen)
+	let tornFrame = List[U8].WithCapacity(64)
+	_ = EncodeWalFrameInto(tornFrame, 4u64, "uncommitted-crash".Bytes(), DEFAULT_MAX_WAL_RECORD_BYTES)
+	let crashed = List[U8].WithCapacity(cleanLen + 13)
+	crashed.AppendSlice(rawBefore.AsSlice())
+	crashed.AppendSlice(tornFrame.AsSlice()[0..13])
+	match fs.WriteBytes(walPath, crashed.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// 3. Reopen WalWriter -> auto-recovers & truncates torn 13B tail, resumes cleanly at LSN 4!
+	let w2 = match WalWriter.Open(walPath, DEFAULT_MAX_WAL_RECORD_BYTES) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(w2.NextLsn() as I64, 4)
+	let lsn4 = match w2.Append("tx-4-post-recovery".Bytes()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(lsn4 as I64, 4)
+	_ = w2.Sync()
+	_ = w2.Close()
+
+	// 4. Final RecoverWalFile confirms all 4 records intact with zero trailing corruption.
+	let rec = match RecoverWalFile(walPath, DEFAULT_MAX_WAL_RECORD_BYTES) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(rec.records.Len(), 4)
+	t.Equal(rec.lastLsn as I64, 4)
+	t.Assert(!rec.truncatedTail, "WAL tail must be clean after recovery")
+	t.Equal(rec.corruptOffset, -1)
+	t.Equal(String.FromBytes(rec.records[0].payload.AsSlice()), "tx-1-commit")
+	t.Equal(String.FromBytes(rec.records[3].payload.AsSlice()), "tx-4-post-recovery")
+}

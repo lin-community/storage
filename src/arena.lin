@@ -1,0 +1,187 @@
+//! Zero-GC flat chunked byte arena (`ByteArena`) eliminating per-entry GC heap pointers
+//! for high-volume keys, posting lists, and row tuples in `lindb`, `lin-search`, and `lin-redis`.
+
+/// Default chunk size for `ByteArena` slabs (64 KiB).
+pub const DEFAULT_ARENA_CHUNK_BYTES: I64 = 65536
+
+/// Default hard upper bound on total bytes allocated by a single `ByteArena` (256 MiB).
+pub const DEFAULT_ARENA_MAX_BYTES: I64 = 268_435_456
+
+/// Compact value-type handle pointing to a contiguous byte range inside a `ByteArena` slab
+/// (zero GC pointers!).
+pub struct ArenaSlice {
+	pub chunkIdx: I32
+	pub offset: I32
+	pub len: I32
+}
+
+/// Flat chunked bump-pointer byte arena with `Reset()` slab retention for zero-alloc epoch reuse.
+pub struct ByteArena {
+	chunks: List[List[U8]]
+	chunkSize: I64
+	maxTotalBytes: I64
+	curChunk: I64
+	curOffset: I64
+	usedBytes: I64
+	totalCapacity: I64
+	allocCount: I64
+}
+
+def ByteArena {
+	/// Creates a `ByteArena` with `chunkSize` slab granularity and `maxTotalBytes` hard cap.
+	pub fun New(chunkSize: I64, maxTotalBytes: I64) -> ByteArena ! StorageError {
+		if chunkSize < 64 || chunkSize > 0x40000000 {
+			return .Err(StorageError.New(.InvalidInput, "arena chunkSize out of range"))
+		}
+		if maxTotalBytes < chunkSize {
+			return .Err(StorageError.New(.InvalidInput, "arena maxTotalBytes must be >= chunkSize"))
+		}
+		let first = List[U8].WithCapacity(chunkSize)
+		EnsureListLen(first, chunkSize)
+		let chunks: List[List[U8]] = [first]
+		.Ok(ByteArena{
+			chunks: chunks
+			chunkSize: chunkSize
+			maxTotalBytes: maxTotalBytes
+			curChunk: 0
+			curOffset: 0
+			usedBytes: 0
+			totalCapacity: chunkSize
+			allocCount: 0
+		})
+	}
+
+	/// Creates a `ByteArena` with default 64 KiB slabs and 256 MiB hard budget.
+	pub fun Default() -> ByteArena {
+		match ByteArena.New(DEFAULT_ARENA_CHUNK_BYTES, DEFAULT_ARENA_MAX_BYTES) {
+			.Ok(a) => a
+			.Err(_) => panic "ByteArena.Default constants must be valid"
+		}
+	}
+
+	fun ReserveRegion(var self, size: I64) -> ArenaSlice ! StorageError {
+		if size < 0 {
+			return .Err(StorageError.New(.InvalidInput, "negative arena allocation size"))
+		}
+		if size == 0 {
+			self.allocCount += 1
+			return .Ok(ArenaSlice{ chunkIdx: 0 as I32; offset: 0 as I32; len: 0 as I32 })
+		}
+		if size > self.maxTotalBytes || size > 0x7FFFFFFF {
+			return .Err(StorageError.New(.LimitExceeded, "arena allocation exceeds maxTotalBytes"))
+		}
+		// Fast path: fits inside current slab (zero heap allocations!).
+		let slab = self.chunks[self.curChunk]
+		if slab.Len() - self.curOffset >= size {
+			let off = self.curOffset
+			self.curOffset = off + size
+			self.usedBytes += size
+			self.allocCount += 1
+			return .Ok(ArenaSlice{ chunkIdx: self.curChunk as I32; offset: off as I32; len: size as I32 })
+		}
+		// Try reusing an already-allocated subsequent slab left over from a prior Reset().
+		var nextIdx = self.curChunk + 1
+		for nextIdx < self.chunks.Len() {
+			let candidate = self.chunks[nextIdx]
+			if candidate.Len() >= size {
+				self.curChunk = nextIdx
+				self.curOffset = size
+				self.usedBytes += size
+				self.allocCount += 1
+				return .Ok(ArenaSlice{ chunkIdx: nextIdx as I32; offset: 0 as I32; len: size as I32 })
+			}
+			nextIdx += 1
+		}
+		// Allocate a new slab, checking hard total capacity cap with overflow-safe subtraction.
+		let newSlabSize = if size > self.chunkSize {
+			size
+		} else {
+			self.chunkSize
+		}
+		if self.maxTotalBytes - self.totalCapacity < newSlabSize {
+			return .Err(StorageError.New(.LimitExceeded, "ByteArena exhausted maxTotalBytes"))
+		}
+		let newSlab = List[U8].WithCapacity(newSlabSize)
+		EnsureListLen(newSlab, newSlabSize)
+		let idx = self.chunks.Len()
+		self.chunks.Push(newSlab)
+		self.totalCapacity += newSlabSize
+		self.curChunk = idx
+		self.curOffset = size
+		self.usedBytes += size
+		self.allocCount += 1
+		.Ok(ArenaSlice{ chunkIdx: idx as I32; offset: 0 as I32; len: size as I32 })
+	}
+
+	/// Allocates `src.Len()` bytes in the arena and copies `src` into the slab.
+	pub fun AllocCopy(var self, src: Slice[U8]) -> ArenaSlice ! StorageError {
+		let n = src.Len()
+		let handle = try self.ReserveRegion(n)
+		if n > 0 {
+			let slab = self.chunks[handle.chunkIdx as I64]
+			CopySliceIntoList(slab, handle.offset as I64, src, 0, n)
+		}
+		.Ok(handle)
+	}
+
+	/// Allocates `size` zero-filled bytes in the arena.
+	pub fun AllocZeroed(var self, size: I64) -> ArenaSlice ! StorageError {
+		let handle = try self.ReserveRegion(size)
+		if size > 0 {
+			let slab = self.chunks[handle.chunkIdx as I64]
+			ZeroListRange(slab, handle.offset as I64, size)
+		}
+		.Ok(handle)
+	}
+
+	/// Returns a zero-copy `Slice[U8]` view for `handle` (valid until `Reset()` overwrites it).
+	pub fun Slice(self, handle: ArenaSlice) -> Slice[U8] ! StorageError {
+		let ci = handle.chunkIdx as I64
+		let off = handle.offset as I64
+		let n = handle.len as I64
+		if ci < 0 || ci >= self.chunks.Len() || off < 0 || n < 0 {
+			return .Err(StorageError.New(.OutOfRange, "invalid ArenaSlice handle"))
+		}
+		let slab = self.chunks[ci]
+		if off > slab.Len() || slab.Len() - off < n {
+			return .Err(StorageError.New(.OutOfRange, "ArenaSlice out of slab bounds"))
+		}
+		.Ok(slab.AsSlice()[off..off + n])
+	}
+
+	/// Copies the bytes referenced by `handle` into `dst`.
+	pub fun CopyOut(self, handle: ArenaSlice, dst: List[U8]) -> Unit ! StorageError {
+		let view = try self.Slice(handle)
+		EnsureListLen(dst, view.Len())
+		CopySliceIntoList(dst, 0, view, 0, view.Len())
+		.Ok(.())
+	}
+
+	/// Resets allocation cursors to zero while retaining pre-allocated slabs for 0-alloc reuse.
+	pub fun Reset(var self) {
+		self.curChunk = 0
+		self.curOffset = 0
+		self.usedBytes = 0
+		self.allocCount = 0
+	}
+
+	/// Total active payload bytes allocated since creation or last `Reset()`.
+	pub fun UsedBytes(self) -> I64 {
+		self.usedBytes
+	}
+
+	/// Total slab backing capacity currently held by the arena.
+	pub fun CapacityBytes(self) -> I64 {
+		self.totalCapacity
+	}
+
+	/// Number of backing slabs currently allocated.
+	pub fun ChunkCount(self) -> I64 {
+		self.chunks.Len()
+	}
+
+	/// Number of allocations served since creation or last `Reset()`.
+	pub fun AllocCount(self) -> I64 {
+		self.allocCount
+	}
+}

@@ -1,0 +1,231 @@
+//! Filesystem-backed CRC32C WAL writer and crash-recovery helpers (`WalWriter`,
+//! `RecoverWalFile`, `RecoverAndTruncateWalFile`), isolated behind `@file:When(BuildTarget.HAS_FS)`.
+
+@file:When(BuildTarget.HAS_FS)
+
+import std.fs
+import std.io
+
+struct WalWriterState {
+	path: String
+	file: fs.File
+	nextLsn: U64
+	maxRecordBytes: I64
+	batchScratch: List[U8]
+	bytesWritten: I64
+	closed: Bool
+}
+
+/// Reads and verifies all intact records from a WAL file at `path`.
+pub fun RecoverWalFile(path: String, maxRecordBytes: I64) -> WalRecovery ! StorageError {
+	if path.Len() == 0 || PathHasNul(path) {
+		return .Err(StorageError.New(.InvalidInput, "invalid WAL file path"))
+	}
+	if !fs.Exists(path) {
+		return .Ok(WalRecovery{
+			records: []
+			lastLsn: 0u64
+			validBytes: 0
+			truncatedTail: false
+			corruptOffset: -1
+			reason: ""
+		})
+	}
+	let raw = match fs.ReadBytes(path) {
+		.Ok(b) => b
+		.Err(e) => return .Err(StorageError.New(.Io, "read WAL file failed: " + e.ToString()))
+	}
+	RecoverWalBytes(raw.AsSlice(), maxRecordBytes)
+}
+
+/// Recovers a WAL file and, if a torn tail or trailing corruption is detected, atomically
+/// truncates the file to `validBytes` so subsequent appends continue cleanly from `lastLsn`.
+pub fun RecoverAndTruncateWalFile(path: String, maxRecordBytes: I64) -> WalRecovery ! StorageError {
+	let rec = try RecoverWalFile(path, maxRecordBytes)
+	if !fs.Exists(path) {
+		return .Ok(rec)
+	}
+	let meta = match fs.Stat(path) {
+		.Ok(m) => m
+		.Err(e) => return .Err(StorageError.New(.Io, "stat WAL file failed: " + e.ToString()))
+	}
+	if rec.validBytes < meta.size {
+		let raw = match fs.ReadBytes(path) {
+			.Ok(b) => b
+			.Err(e) => return .Err(StorageError.New(.Io, "read WAL file for truncation failed: " + e.ToString()))
+		}
+		let tmpPath = path + ".recover.tmp"
+		var tmp = match fs.File.OpenWith(tmpPath, .{
+			read: true
+			write: true
+			create: true
+			truncate: true
+		}) {
+			.Ok(f) => f
+			.Err(e) => return .Err(StorageError.New(.Io, "create WAL recovery temp failed: " + e.ToString()))
+		}
+		if rec.validBytes > 0 {
+			match WriteAllToFile(var tmp, raw.AsSlice()[0..rec.validBytes]) {
+				.Ok(_) => {}
+				.Err(e) => {
+					tmp.Close()
+					_ = fs.Remove(tmpPath)
+					return .Err(e)
+				}
+			}
+		}
+		match tmp.Sync() {
+			.Ok(_) => {}
+			.Err(e) => {
+				tmp.Close()
+				_ = fs.Remove(tmpPath)
+				return .Err(StorageError.New(.Io, "sync WAL recovery temp failed: " + e.ToString()))
+			}
+		}
+		tmp.Close()
+		match fs.Rename(tmpPath, path) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(StorageError.New(.Io, "rename recovered WAL failed: " + e.ToString()))
+		}
+	}
+	.Ok(rec)
+}
+
+/// Thread-safe, crash-safe CRC32C WAL writer supporting sequential append and group-commit batches.
+pub struct WalWriter {
+	state: ^WalWriterState
+	lock: KitLock
+}
+
+def WalWriter {
+	/// Opens a WAL file at `path`, automatically recovering and truncating any torn tail before
+	/// positioning the write cursor at `validBytes` with `nextLsn = lastLsn + 1`.
+	pub fun Open(path: String, maxRecordBytes: I64) -> WalWriter ! StorageError {
+		if path.Len() == 0 || PathHasNul(path) {
+			return .Err(StorageError.New(.InvalidInput, "invalid WAL file path"))
+		}
+		if maxRecordBytes <= 0 {
+			return .Err(StorageError.New(.InvalidInput, "maxRecordBytes must be > 0"))
+		}
+		let rec = try RecoverAndTruncateWalFile(path, maxRecordBytes)
+		var f = try OpenOrCreatePageFile(path)
+		match f.Seek(io.SeekFrom.Start(rec.validBytes)) {
+			.Ok(_) => {}
+			.Err(e) => {
+				f.Close()
+				return .Err(StorageError.New(.Io, "seek WAL end failed: " + e.ToString()))
+			}
+		}
+		.Ok(WalWriter{
+			state: box WalWriterState{
+				path: path
+				file: f
+				nextLsn: rec.lastLsn + 1u64
+				maxRecordBytes: maxRecordBytes
+				batchScratch: List[U8].WithCapacity(8192)
+				bytesWritten: rec.validBytes
+				closed: false
+			}
+			lock: KitLock.New()
+		})
+	}
+
+	/// Appends a single record to the WAL file (call `Sync()` for durability).
+	pub fun Append(self, payload: Slice[U8]) -> U64 ! StorageError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		if (*st).closed {
+			return .Err(StorageError.New(.Closed, "WalWriter is closed"))
+		}
+		(*st).batchScratch.Clear()
+		let lsn = (*st).nextLsn
+		try EncodeWalFrameInto((*st).batchScratch, lsn, payload, (*st).maxRecordBytes)
+		var f = (*st).file
+		try WriteAllToFile(var f, (*st).batchScratch.AsSlice())
+		(*st).nextLsn = lsn + 1u64
+		(*st).bytesWritten += (*st).batchScratch.Len()
+		.Ok(lsn)
+	}
+
+	/// Encodes a batch of records into a single contiguous write buffer, writes once, and
+	/// optionally syncs to disk (group commit). Returns the highest assigned LSN.
+	pub fun AppendBatch(self, payloads: List[List[U8]], sync: Bool) -> U64 ! StorageError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		if (*st).closed {
+			return .Err(StorageError.New(.Closed, "WalWriter is closed"))
+		}
+		if payloads.Len() == 0 {
+			if sync {
+				var f = (*st).file
+				match f.Sync() {
+					.Ok(_) => {}
+					.Err(e) => return .Err(StorageError.New(.Io, "WAL sync failed: " + e.ToString()))
+				}
+			}
+			return .Ok((*st).nextLsn - 1u64)
+		}
+		(*st).batchScratch.Clear()
+		var lsn = (*st).nextLsn
+		var i: I64 = 0
+		for i < payloads.Len() {
+			try EncodeWalFrameInto((*st).batchScratch, lsn, payloads[i].AsSlice(), (*st).maxRecordBytes)
+			lsn += 1u64
+			i += 1
+		}
+		var f = (*st).file
+		try WriteAllToFile(var f, (*st).batchScratch.AsSlice())
+		if sync {
+			match f.Sync() {
+				.Ok(_) => {}
+				.Err(e) => return .Err(StorageError.New(.Io, "WAL batch sync failed: " + e.ToString()))
+			}
+		}
+		let lastLsn = lsn - 1u64
+		(*st).nextLsn = lsn
+		(*st).bytesWritten += (*st).batchScratch.Len()
+		.Ok(lastLsn)
+	}
+
+	/// Flushes buffered OS writes to durable storage.
+	pub fun Sync(self) -> Unit ! StorageError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		if (*self.state).closed {
+			return .Err(StorageError.New(.Closed, "WalWriter is closed"))
+		}
+		var f = (*self.state).file
+		match f.Sync() {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(StorageError.New(.Io, "WAL sync failed: " + e.ToString()))
+		}
+	}
+
+	/// Returns the next LSN that will be assigned.
+	pub fun NextLsn(self) -> U64 {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).nextLsn
+	}
+
+	/// Returns the total valid byte size of the WAL file.
+	pub fun BytesWritten(self) -> I64 {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).bytesWritten
+	}
+
+	/// Closes the WAL file handle idempotently.
+	pub fun Close(self) -> Unit ! StorageError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		if !(*self.state).closed {
+			var f = (*self.state).file
+			f.Close()
+			(*self.state).closed = true
+		}
+		.Ok(.())
+	}
+}

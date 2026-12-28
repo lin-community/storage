@@ -1,0 +1,159 @@
+//! Formal `@Bench` benchmarks for `storage-kit` core hot paths:
+//! `BenchCrc32c64KB`, `BenchPageCacheHit4KB`, `BenchWalAppendBatch4KB`,
+//! `BenchSegmentLookup`, and `BenchByteArenaAlloc1k`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun BenchKey(n: I64) -> List[U8] {
+	let s = n.ToString()
+	let pad = if s.Len() < 6 { 6 - s.Len() } else { 0 }
+	let sb = StringBuilder.WithCapacity(10)
+	sb.Append("key:")
+	var i: I64 = 0
+	for i < pad {
+		sb.AppendByte(b'0')
+		i += 1
+	}
+	sb.Append(s)
+	let out = List[U8].WithCapacity(10)
+	out.AppendSlice(sb.Build().Bytes())
+	out
+}
+
+@Bench
+pub fun BenchCrc32c64KB(b: ^testing.Bench) {
+	let buf = List[U8].WithCapacity(65536)
+	var i: I64 = 0
+	for i < 65536 {
+		buf.Push((i * 131 + 17 & 0xFF) as U8)
+		i += 1
+	}
+	let sl = buf.AsSlice()
+	b.SetBytes(65536)
+	b.Iter { =>
+		let c = Crc32c(sl)
+		b.Keep(c as I64)
+	}
+}
+
+@Bench
+pub fun BenchPageCacheHit4KB(b: ^testing.Bench) {
+	let mem = match MemPageIo.New(PAGE_SIZE_4K) {
+		.Ok(m) => m
+		.Err(_) => return
+	}
+	let page = List[U8].WithCapacity(PAGE_SIZE_4K)
+	var i: I64 = 0
+	for i < PAGE_SIZE_4K {
+		page.Push((i & 0xFF) as U8)
+		i += 1
+	}
+	var p: I64 = 0
+	for p < 8 {
+		_ = mem.WritePage(p, page.AsSlice())
+		p += 1
+	}
+	let pool = match PageCache.New(mem, 16) {
+		.Ok(c) => c
+		.Err(_) => return
+	}
+	let dst = List[U8].WithCapacity(PAGE_SIZE_4K)
+	EnsureListLen(dst, PAGE_SIZE_4K)
+	// Warm up page 3 into the buffer pool.
+	_ = pool.FetchPageReadInto(3, dst)
+	b.SetBytes(PAGE_SIZE_4K)
+	b.Iter { =>
+		_ = pool.FetchPageReadInto(3, dst)
+		b.Keep(dst[0] as I64)
+	}
+}
+
+@Bench
+pub fun BenchWalAppendBatch4KB(b: ^testing.Bench) {
+	// 8 × 512B = 4096B payload batch encoded with CRC32C framing.
+	let batch = List[List[U8]].WithCapacity(8)
+	var r: I64 = 0
+	for r < 8 {
+		let rec = List[U8].WithCapacity(512)
+		var j: I64 = 0
+		for j < 512 {
+			rec.Push((r * 37 + j & 0xFF) as U8)
+			j += 1
+		}
+		batch.Push(rec)
+		r += 1
+	}
+	let wal = box (match WalMemoryLog.New(DEFAULT_MAX_WAL_RECORD_BYTES) {
+		.Ok(w) => w
+		.Err(_) => return
+	})
+	// Warm up backing buffer capacity once.
+	_ = (*wal).AppendBatch(batch)
+	b.SetBytes(4096)
+	b.Iter { =>
+		(*wal).Reset()
+		let lsn = match (*wal).AppendBatch(batch) {
+			.Ok(v) => v
+			.Err(_) => 0u64
+		}
+		b.Keep(lsn as I64)
+	}
+}
+
+@Bench
+pub fun BenchSegmentLookup(b: ^testing.Bench) {
+	var writer = SegmentWriter.Default()
+	var i: I64 = 0
+	for i < 1000 {
+		let k = BenchKey(i)
+		let v = ("value-payload-" + i.ToString()).Bytes()
+		_ = writer.Put(k.AsSlice(), v)
+		i += 1
+	}
+	let raw = match writer.Finish() {
+		.Ok(d) => d
+		.Err(_) => return
+	}
+	let reader = match SegmentReader.Open(raw.AsSlice(), DEFAULT_MAX_SEGMENT_ENTRY_BYTES) {
+		.Ok(r) => r
+		.Err(_) => return
+	}
+	let probeKey = BenchKey(733)
+	let probeSlice = probeKey.AsSlice()
+	b.Iter { =>
+		let n = match reader.Get(probeSlice) {
+			.Ok(.Found(val)) => val.Len()
+			_ => 0
+		}
+		b.Keep(n)
+	}
+}
+
+@Bench
+pub fun BenchByteArenaAlloc1k(b: ^testing.Bench) {
+	let payload = List[U8].WithCapacity(32)
+	var i: I64 = 0
+	for i < 32 {
+		payload.Push((i + 1) as U8)
+		i += 1
+	}
+	let sl = payload.AsSlice()
+	let arena = box ByteArena.Default()
+	// Warm up one 64 KiB slab so Reset()+1000×32B runs with 0 GC allocations.
+	b.SetBytes(32000)
+	b.Iter { =>
+		(*arena).Reset()
+		var k: I64 = 0
+		var acc: I64 = 0
+		for k < 1000 {
+			match (*arena).AllocCopy(sl) {
+				.Ok(h) => acc += h.offset as I64
+				.Err(_) => break
+			}
+			k += 1
+		}
+		b.Keep(acc)
+	}
+}

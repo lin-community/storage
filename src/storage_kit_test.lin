@@ -1,0 +1,768 @@
+//! Comprehensive cross-platform unit, adversarial, and concurrency tests for `storage-kit`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun BytesOf(s: String) -> List[U8] {
+	let out = List[U8].WithCapacity(s.Len())
+	out.AppendSlice(s.Bytes())
+	out
+}
+
+fun MakePattern(len: I64, seed: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(len)
+	var i: I64 = 0
+	for i < len {
+		out.Push((i * 31 + seed * 17 + 7 & 0xFF) as U8)
+		i += 1
+	}
+	out
+}
+
+fun PaddedKey(prefix: String, n: I64) -> List[U8] {
+	let s = n.ToString()
+	let pad = if s.Len() < 5 { 5 - s.Len() } else { 0 }
+	let sb = StringBuilder.WithCapacity(prefix.Len() + 5)
+	sb.Append(prefix)
+	var i: I64 = 0
+	for i < pad {
+		sb.AppendByte(b'0')
+		i += 1
+	}
+	sb.Append(s)
+	BytesOf(sb.Build())
+}
+
+@Test
+pub fun TestCrc32cKatAndBoundaryLengths(t: ^testing.Test) {
+	// Official RFC 3720 (iSCSI) Castagnoli CRC32C Known-Answer Test vectors.
+	let empty: List[U8] = []
+	t.Equal(Crc32c(empty.AsSlice()) as I64, 0)
+	t.Equal(Crc32c("123456789".Bytes()) as I64, 0xE3069283)
+
+	let z32 = List[U8].WithCapacity(32)
+	EnsureListLen(z32, 32)
+	t.Equal(Crc32c(z32.AsSlice()) as I64, 0x8A9136AA)
+
+	let ff32 = List[U8].WithCapacity(32)
+	var i: I64 = 0
+	for i < 32 {
+		ff32.Push(0xFFu8)
+		i += 1
+	}
+	t.Equal(Crc32c(ff32.AsSlice()) as I64, 0x62A8AB43)
+
+	let seq32 = List[U8].WithCapacity(32)
+	i = 0
+	for i < 32 {
+		seq32.Push(i as U8)
+		i += 1
+	}
+	t.Equal(Crc32c(seq32.AsSlice()) as I64, 0x46DD794E)
+
+	// Mask/Unmask round-trip.
+	let masked = MaskCrc32c(0xE3069283u32)
+	t.Assert(masked != 0xE3069283u32, "masked CRC should differ")
+	t.Equal(UnmaskCrc32c(masked) as I64, 0xE3069283)
+
+	// Boundary & unaligned lengths: incremental streaming must match single-shot exactly.
+	let lens: List[I64] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 257, 4096]
+	var li: I64 = 0
+	for li < lens.Len() {
+		let n = lens[li]
+		let buf = MakePattern(n, li + 1)
+		let sl = buf.AsSlice()
+		let full = Crc32c(sl)
+		// Split at odd offset 1 and odd offset 7
+		if n > 1 {
+			let c1 = Crc32cUpdate(Crc32cUpdate(0u32, sl[0..1]), sl[1..n])
+			t.Equal(c1 as I64, full as I64, "split@1 mismatch for len=" + n.ToString())
+		}
+		if n > 7 {
+			let c7 = Crc32cUpdate(Crc32cUpdate(0u32, sl[0..7]), sl[7..n])
+			t.Equal(c7 as I64, full as I64, "split@7 mismatch for len=" + n.ToString())
+		}
+		li += 1
+	}
+}
+
+@Test
+pub fun TestPageCache4KAnd8KClockPinDirtyAndEviction(t: ^testing.Test) {
+	// 1. 4 KiB pool with 3 frames: verify Pin/Unpin, Dirty Flush, Clock second-chance, PoolExhausted.
+	let mem = match MemPageIo.New(PAGE_SIZE_4K) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let pool = match PageCache.New(mem, 3) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// Allocate 3 pages (0, 1, 2) and pin all 3.
+	let h0 = match pool.NewPage() {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let h1 = match pool.NewPage() {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let h2 = match pool.NewPage() {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(h0.pageId, 0)
+	t.Equal(h1.pageId, 1)
+	t.Equal(h2.pageId, 2)
+
+	match pool.WriteFrameAt(h0.frameId, 0, "PAGE-ZERO".Bytes()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match pool.WriteFrameAt(h1.frameId, 100, "PAGE-ONE".Bytes()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match pool.WriteFrameAt(h2.frameId, PAGE_SIZE_4K - 8, "PAGE-TWO".Bytes()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Out-of-bounds in-page write/read must fail safely.
+	let smallBuf: List[U8] = []
+	match pool.WriteFrameAt(h2.frameId, PAGE_SIZE_4K - 4, "12345678".Bytes()) {
+		.Ok(_) => t.Fail("expected OutOfRange on overflow write")
+		.Err(e) => t.Assert(e.kind == .OutOfRange, "expected OutOfRange")
+	}
+	match pool.ReadFrameAt(h2.frameId, PAGE_SIZE_4K - 2, smallBuf, 4) {
+		.Ok(_) => t.Fail("expected OutOfRange on overflow read")
+		.Err(e) => t.Assert(e.kind == .OutOfRange, "expected OutOfRange")
+	}
+
+	// All 3 frames pinned -> NewPage must fail with PoolExhausted, Evict returns None.
+	match pool.NewPage() {
+		.Ok(_) => t.Fail("expected PoolExhausted when all frames pinned")
+		.Err(e) => t.Assert(e.kind == .PoolExhausted, "expected PoolExhausted")
+	}
+	match pool.Evict() {
+		.Ok(.None) => {}
+		_ => t.Fail("expected Evict() == None when all frames pinned")
+	}
+
+	// Unpin all 3, then fetch page 0 again to give it a Clock second-chance bit.
+	_ = pool.Unpin(0, true)
+	_ = pool.Unpin(1, true)
+	_ = pool.Unpin(2, true)
+	// Extra unpin must error cleanly.
+	match pool.Unpin(2, false) {
+		.Ok(_) => t.Fail("expected InvalidInput on double unpin")
+		.Err(e) => t.Assert(e.kind == .InvalidInput, "expected InvalidInput")
+	}
+
+	// Evict clears refBits on first pass and evicts unpinned page cleanly (flushing dirty data).
+	let evicted = match pool.Evict() {
+		.Ok(.Some(pid)) => pid
+		_ => {
+			t.Fail("expected one page evicted")
+			return
+		}
+	}
+	t.Assert(evicted >= 0 && evicted <= 2, "evicted pageId valid")
+
+	// Allocate page 3 (reuses evicted slot), write data, FlushAll, and verify all 4 pages from MemPageIo.
+	let h3 = match pool.NewPage() {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(h3.pageId, 3)
+	_ = pool.WriteFrameAt(h3.frameId, 16, "PAGE-THREE".Bytes())
+	_ = pool.Unpin(3, true)
+	match pool.FlushAll() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	t.Equal(mem.PageCount(), 4)
+	t.Assert(mem.SyncCount() >= 1, "FlushAll must call PageIo.Sync")
+
+	// Read back via FetchPageReadInto and verify exact bytes for page 0 and page 2.
+	let out = List[U8].WithCapacity(PAGE_SIZE_4K)
+	match pool.FetchPageReadInto(0, out) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	t.Equal(String.FromBytes(out.AsSlice()[0..9]), "PAGE-ZERO")
+	match pool.FetchPageReadInto(2, out) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	t.Equal(String.FromBytes(out.AsSlice()[PAGE_SIZE_4K - 8..PAGE_SIZE_4K]), "PAGE-TWO")
+
+	// 2. 8 KiB page pool verification.
+	let mem8 = match MemPageIo.New(PAGE_SIZE_8K) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let pool8 = match PageCache.New(mem8, 2) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(pool8.PageSize(), PAGE_SIZE_8K)
+	let p8 = match pool8.NewPage() {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = pool8.WriteFrameAt(p8.frameId, PAGE_SIZE_8K - 5, "8K-OK".Bytes())
+	_ = pool8.Unpin(p8.pageId, true)
+	_ = pool8.FlushAll()
+	let out8 = List[U8].WithCapacity(PAGE_SIZE_8K)
+	_ = pool8.FetchPageReadInto(0, out8)
+	t.Equal(String.FromBytes(out8.AsSlice()[PAGE_SIZE_8K - 5..PAGE_SIZE_8K]), "8K-OK")
+}
+
+@Test
+pub fun TestMemPageIoFaultInjectionAndBlockStore(t: ^testing.Test) {
+	let mem = match MemPageIo.New(PAGE_SIZE_4K) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let page = MakePattern(PAGE_SIZE_4K, 9)
+	match mem.WritePage(0, page.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Inject short write (power failure halfway through page 1).
+	mem.InjectShortWrite(137)
+	match mem.WritePage(1, page.AsSlice()) {
+		.Ok(_) => t.Fail("expected Io error on injected short write")
+		.Err(e) => t.Assert(e.kind == .Io, "expected Io")
+	}
+
+	// Corrupt a byte and verify read observes the flip.
+	_ = mem.CorruptByte(0, 42, 0x01u8)
+	let dst = List[U8].WithCapacity(PAGE_SIZE_4K)
+	_ = mem.ReadPageInto(0, dst)
+	t.Equal(dst[42] as I64, (page[42] ^ 0x01u8) as I64)
+
+	// FailNextSync + recovery.
+	mem.FailNextSync()
+	match mem.Sync() {
+		.Ok(_) => t.Fail("expected Io error on FailNextSync")
+		.Err(e) => t.Assert(e.kind == .Io, "expected Io")
+	}
+	match mem.Sync() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Raw unaligned truncation triggers Corrupt on truncated page read.
+	_ = mem.TruncateRawBytes(PAGE_SIZE_4K + 100)
+	match mem.ReadPageInto(1, dst) {
+		.Ok(_) => t.Fail("expected Corrupt/OutOfRange on truncated page")
+		.Err(e) => t.Assert(e.kind == .Corrupt || e.kind == .OutOfRange, "expected Corrupt or OutOfRange")
+	}
+
+	_ = mem.Close()
+	match mem.ReadPageInto(0, dst) {
+		.Ok(_) => t.Fail("expected Closed after Close()")
+		.Err(e) => t.Assert(e.kind == .Closed, "expected Closed")
+	}
+
+	// MemBlockStore DIP contract tests.
+	let bs = MemBlockStore.New()
+	_ = bs.WriteBlock("seg/002", "beta".Bytes())
+	_ = bs.WriteBlock("seg/001", "alpha".Bytes())
+	_ = bs.WriteBlock("meta/root", "root".Bytes())
+	let segs = match bs.ListBlocks("seg/") {
+		.Ok(ks) => ks
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(segs.Len(), 2)
+	t.Equal(segs[0], "seg/001")
+	t.Equal(segs[1], "seg/002")
+	let got = match bs.ReadBlock("seg/001") {
+		.Ok(.Some(v)) => String.FromBytes(v.AsSlice())
+		_ => ""
+	}
+	t.Equal(got, "alpha")
+	let del = match bs.DeleteBlock("seg/001") {
+		.Ok(b) => b
+		.Err(_) => false
+	}
+	t.Assert(del, "DeleteBlock should return true")
+}
+
+@Test
+pub fun TestWalRecoveryTornTailAndCorruption(t: ^testing.Test) {
+	// 1. Empty WAL recovers cleanly.
+	let empty: List[U8] = []
+	let recEmpty = match RecoverWalBytes(empty.AsSlice(), DEFAULT_MAX_WAL_RECORD_BYTES) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(recEmpty.records.Len(), 0)
+	t.Equal(recEmpty.lastLsn as I64, 0)
+	t.Equal(recEmpty.validBytes, 0)
+	t.Assert(!recEmpty.truncatedTail, "empty WAL not truncated")
+	t.Equal(recEmpty.corruptOffset, -1)
+
+	// 2. Append boundary lengths + batch.
+	var wal = match WalMemoryLog.New(65536) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let lens: List[I64] = [0, 1, 7, 8, 15, 16, 17, 128]
+	var i: I64 = 0
+	for i < lens.Len() {
+		let p = MakePattern(lens[i], i + 3)
+		let lsn = match wal.Append(p.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Equal(lsn as I64, i + 1)
+		i += 1
+	}
+	let batch: List[List[U8]] = [BytesOf("batch-a"), BytesOf("batch-b")]
+	let lastBatchLsn = match wal.AppendBatch(batch) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(lastBatchLsn as I64, 10)
+
+	let recFull = match wal.Recover() {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(recFull.records.Len(), 10)
+	t.Equal(recFull.lastLsn as I64, 10)
+	t.Equal(recFull.validBytes, wal.Bytes().Len())
+	t.Assert(!recFull.truncatedTail, "full WAL should not be truncated")
+	t.Equal(recFull.corruptOffset, -1)
+
+	// 3. Torn tail truncation at 1, 3, 7, 15, 19 bytes (partial header) and partial payload.
+	let goodLen = wal.Bytes().Len()
+	let extraFrame = List[U8].WithCapacity(64)
+	_ = EncodeWalFrameInto(extraFrame, 11u64, MakePattern(32, 99).AsSlice(), 65536)
+	let cutSizes: List[I64] = [1, 3, 7, 15, 19, 20, 21, 35, 51]
+	i = 0
+	for i < cutSizes.Len() {
+		let cut = cutSizes[i]
+		let torn = List[U8].WithCapacity(goodLen + cut)
+		torn.AppendSlice(wal.Bytes())
+		torn.AppendSlice(extraFrame.AsSlice()[0..cut])
+		let r = match RecoverWalBytes(torn.AsSlice(), 65536) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Equal(r.records.Len(), 10, "torn cut=" + cut.ToString())
+		t.Equal(r.lastLsn as I64, 10)
+		t.Equal(r.validBytes, goodLen)
+		t.Assert(r.truncatedTail, "expected truncatedTail=true for cut=" + cut.ToString())
+		t.Equal(r.corruptOffset, -1)
+		i += 1
+	}
+
+	// 4. 1-bit flip in payload of frame 11 -> CRC32C mismatch detected at exact frame offset!
+	let corrupt = List[U8].WithCapacity(goodLen + extraFrame.Len())
+	corrupt.AppendSlice(wal.Bytes())
+	corrupt.AppendSlice(extraFrame.AsSlice())
+	corrupt[goodLen + WAL_HEADER_LEN + 5] = corrupt[goodLen + WAL_HEADER_LEN + 5] ^ 0x01u8
+	let rBadCrc = match RecoverWalBytes(corrupt.AsSlice(), 65536) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(rBadCrc.records.Len(), 10)
+	t.Equal(rBadCrc.validBytes, goodLen)
+	t.Equal(rBadCrc.corruptOffset, goodLen)
+	t.Assert(!rBadCrc.truncatedTail, "CRC corruption is not truncatedTail")
+
+	// 5. 1-bit flip in LSN header byte of frame 11 -> CRC32C also catches header corruption!
+	let corruptLsn = List[U8].WithCapacity(goodLen + extraFrame.Len())
+	corruptLsn.AppendSlice(wal.Bytes())
+	corruptLsn.AppendSlice(extraFrame.AsSlice())
+	corruptLsn[goodLen + 4] = corruptLsn[goodLen + 4] ^ 0x02u8
+	let rBadLsn = match RecoverWalBytes(corruptLsn.AsSlice(), 65536) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(rBadLsn.records.Len(), 10)
+	t.Equal(rBadLsn.corruptOffset, goodLen)
+
+	// 6. Oversized payload rejection on write (anti-bomb).
+	let big = MakePattern(100, 1)
+	var tinyWal = match WalMemoryLog.New(64) {
+		.Ok(w) => w
+		.Err(_) => return
+	}
+	match tinyWal.Append(big.AsSlice()) {
+		.Ok(_) => t.Fail("expected LimitExceeded for payload > maxRecordBytes")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "expected LimitExceeded")
+	}
+}
+
+@Test
+pub fun TestSegmentLookupTamperDetectionAndCompaction(t: ^testing.Test) {
+	// Build older segment (segOld): keys 0..99 with "old-<i>"
+	var wOld = match SegmentWriter.New(8, DEFAULT_MAX_SEGMENT_ENTRY_BYTES) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var i: I64 = 0
+	for i < 100 {
+		let k = PaddedKey("k:", i)
+		let v = BytesOf("old-" + i.ToString())
+		match wOld.Put(k.AsSlice(), v.AsSlice()) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail(e.ToString())
+		}
+		i += 1
+	}
+	// Out-of-order key must be rejected.
+	match wOld.Put(PaddedKey("k:", 50).AsSlice(), "dup".Bytes()) {
+		.Ok(_) => t.Fail("expected InvalidInput for non-ascending key")
+		.Err(e) => t.Assert(e.kind == .InvalidInput, "expected InvalidInput")
+	}
+	let rawOld = match wOld.Finish() {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// Open and verify binary search lookup across all 100 keys + missing keys.
+	let rOld = match SegmentReader.Open(rawOld.AsSlice(), DEFAULT_MAX_SEGMENT_ENTRY_BYTES) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(rOld.EntryCount(), 100)
+	t.Equal(rOld.IndexCount(), 13)
+	i = 0
+	for i < 100 {
+		match rOld.Get(PaddedKey("k:", i).AsSlice()) {
+			.Ok(.Found(val)) => t.Equal(String.FromBytes(val), "old-" + i.ToString())
+			_ => t.Fail("missing key " + i.ToString())
+		}
+		i += 1
+	}
+	match rOld.Get("k:00100".Bytes()) {
+		.Ok(.NotFound) => {}
+		_ => t.Fail("expected NotFound for missing key")
+	}
+	match rOld.Get("a:00000".Bytes()) {
+		.Ok(.NotFound) => {}
+		_ => t.Fail("expected NotFound before first key")
+	}
+
+	// Tamper 1 bit in data region -> must be rejected with Corrupt.
+	let badData = List[U8].WithCapacity(rawOld.Len())
+	badData.AppendSlice(rawOld.AsSlice())
+	badData[10] = badData[10] ^ 0x01u8
+	match SegmentReader.Open(badData.AsSlice(), DEFAULT_MAX_SEGMENT_ENTRY_BYTES) {
+		.Ok(_) => t.Fail("expected Corrupt on data bit flip")
+		.Err(e) => t.Assert(e.kind == .Corrupt, "expected Corrupt")
+	}
+
+	// Tamper 1 bit in footer magic -> must be rejected with Corrupt.
+	let badMagic = List[U8].WithCapacity(rawOld.Len())
+	badMagic.AppendSlice(rawOld.AsSlice())
+	badMagic[badMagic.Len() - 1] = b'X'
+	match SegmentReader.Open(badMagic.AsSlice(), DEFAULT_MAX_SEGMENT_ENTRY_BYTES) {
+		.Ok(_) => t.Fail("expected Corrupt on bad footer magic")
+		.Err(e) => t.Assert(e.kind == .Corrupt, "expected Corrupt")
+	}
+
+	// Build newer segment (segNew): overwrites even keys < 20, deletes odd keys < 20, adds 100..104.
+	var wNew = match SegmentWriter.New(4, DEFAULT_MAX_SEGMENT_ENTRY_BYTES) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	i = 0
+	for i < 20 {
+		if i % 2 == 0 {
+			_ = wNew.Put(PaddedKey("k:", i).AsSlice(), BytesOf("new-" + i.ToString()).AsSlice())
+		} else {
+			_ = wNew.Delete(PaddedKey("k:", i).AsSlice())
+		}
+		i += 1
+	}
+	i = 100
+	for i < 105 {
+		_ = wNew.Put(PaddedKey("k:", i).AsSlice(), BytesOf("new-" + i.ToString()).AsSlice())
+		i += 1
+	}
+	let rawNew = match wNew.Finish() {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let rNew = match SegmentReader.Open(rawNew.AsSlice(), DEFAULT_MAX_SEGMENT_ENTRY_BYTES) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// Compact newest-first [rNew, rOld] with dropTombstones=true.
+	let mergedBytes = match CompactSegments([rNew, rOld], true, 8, DEFAULT_MAX_SEGMENT_ENTRY_BYTES) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let rMerged = match SegmentReader.Open(mergedBytes.AsSlice(), DEFAULT_MAX_SEGMENT_ENTRY_BYTES) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	// 100 old + 5 added - 10 deleted = 95 live keys.
+	t.Equal(rMerged.EntryCount(), 95)
+	match rMerged.Get(PaddedKey("k:", 4).AsSlice()) {
+		.Ok(.Found(v)) => t.Equal(String.FromBytes(v), "new-4")
+		_ => t.Fail("expected new-4")
+	}
+	match rMerged.Get(PaddedKey("k:", 5).AsSlice()) {
+		.Ok(.NotFound) => {}
+		_ => t.Fail("expected k:00005 deleted by compaction")
+	}
+	match rMerged.Get(PaddedKey("k:", 50).AsSlice()) {
+		.Ok(.Found(v)) => t.Equal(String.FromBytes(v), "old-50")
+		_ => t.Fail("expected old-50 preserved")
+	}
+	match rMerged.Get(PaddedKey("k:", 104).AsSlice()) {
+		.Ok(.Found(v)) => t.Equal(String.FromBytes(v), "new-104")
+		_ => t.Fail("expected new-104 added")
+	}
+
+	// Compact with dropTombstones=false retains Tombstones.
+	let keepTombBytes = match CompactSegments([rNew, rOld], false, 8, DEFAULT_MAX_SEGMENT_ENTRY_BYTES) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let rKeep = match SegmentReader.Open(keepTombBytes.AsSlice(), DEFAULT_MAX_SEGMENT_ENTRY_BYTES) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(rKeep.EntryCount(), 105)
+	match rKeep.Get(PaddedKey("k:", 5).AsSlice()) {
+		.Ok(.Tombstone) => {}
+		_ => t.Fail("expected Tombstone preserved when dropTombstones=false")
+	}
+}
+
+@Test
+pub fun TestByteArenaReuseAndBounds(t: ^testing.Test) {
+	var arena = match ByteArena.New(256, 1024) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let handles: List[ArenaSlice] = []
+	let lens: List[I64] = [0, 1, 7, 8, 15, 16, 17, 64, 128, 200]
+	var i: I64 = 0
+	for i < lens.Len() {
+		let p = MakePattern(lens[i], i + 11)
+		let h = match arena.AllocCopy(p.AsSlice()) {
+			.Ok(s) => s
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		handles.Push(h)
+		i += 1
+	}
+	t.Assert(arena.ChunkCount() >= 2, "expected multiple slabs")
+	i = 0
+	for i < lens.Len() {
+		let expected = MakePattern(lens[i], i + 11)
+		let got = match arena.Slice(handles[i]) {
+			.Ok(s) => s
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Equal(CompareBytes(got, expected.AsSlice()), 0, "arena slice mismatch at i=" + i.ToString())
+		i += 1
+	}
+
+	// Reset retains slabs with zero new chunk allocations on second epoch.
+	let chunksBefore = arena.ChunkCount()
+	arena.Reset()
+	t.Equal(arena.UsedBytes(), 0)
+	t.Equal(arena.AllocCount(), 0)
+	let z = match arena.AllocZeroed(64) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let zv = match arena.Slice(z) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(zv.Len(), 64)
+	t.Equal(zv[0] as I64, 0)
+	t.Equal(zv[63] as I64, 0)
+	t.Equal(arena.ChunkCount(), chunksBefore)
+
+	// Exceeding maxTotalBytes must return LimitExceeded.
+	match arena.AllocZeroed(2048) {
+		.Ok(_) => t.Fail("expected LimitExceeded")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "expected LimitExceeded")
+	}
+	// Invalid handle rejected.
+	match arena.Slice(ArenaSlice{ chunkIdx: 99 as I32; offset: 0 as I32; len: 4 as I32 }) {
+		.Ok(_) => t.Fail("expected OutOfRange on invalid handle")
+		.Err(e) => t.Assert(e.kind == .OutOfRange, "expected OutOfRange")
+	}
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+pub fun TestPageCacheConcurrentRace(t: ^testing.Test) {
+	let mem = match MemPageIo.New(PAGE_SIZE_4K) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	// Pre-populate 16 pages with tagged headers.
+	var p: I64 = 0
+	for p < 16 {
+		let buf = MakePattern(PAGE_SIZE_4K, p + 1)
+		buf[0] = (p & 0xFF) as U8
+		_ = mem.WritePage(p, buf.AsSlice())
+		p += 1
+	}
+	// Small 8-frame pool forces continuous concurrent Clock evictions & hits.
+	let pool = match PageCache.New(mem, 8) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let ch: Channel[I64] = Channel[I64].New(8)
+	var w: I64 = 0
+	for w < 8 {
+		let wid = w
+		_ = spawn {
+			let local = List[U8].WithCapacity(PAGE_SIZE_4K)
+			var ok: I64 = 0
+			var k: I64 = 0
+			for k < 120 {
+				let pid = (wid * 3 + k) % 16
+				match pool.FetchPageReadInto(pid, local) {
+					.Ok(_) => {
+						if local.Len() == PAGE_SIZE_4K && local[0] as I64 == pid {
+							ok += 1
+						}
+					}
+					.Err(_) => {}
+				}
+				k += 1
+			}
+			_ = ch <- ok
+		}
+		w += 1
+	}
+	var totalOk: I64 = 0
+	w = 0
+	for w < 8 {
+		if let .Some(v) = <-ch {
+			totalOk += v
+		}
+		w += 1
+	}
+	t.Equal(totalOk, 8 * 120)
+	let st = pool.Stats()
+	t.Assert(st.hits > 0 && st.evictions > 0, "expected concurrent hits and evictions")
+}

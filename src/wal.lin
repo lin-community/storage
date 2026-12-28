@@ -1,0 +1,264 @@
+//! CRC32C Write-Ahead Log (WAL) binary frame codec and deterministic crash-recovery engine.
+//!
+//! Frame wire layout (all little-endian, 20-byte fixed header):
+//! ```text
+//! [magic:4 = "LWAL"][lsn:8 (U64)][payloadLen:4 (U32)][crc32c:4 (U32)][payload:payloadLen]
+//! ```
+//! `crc32c` is computed over `[lsn:8][payloadLen:4][payload:N]` so any single-bit flip in
+//! the LSN, length prefix, or payload is detected. Torn tails and corrupt trailing frames are
+//! accurately located at `validBytes` without silently swallowing bad records.
+
+/// 4-byte WAL frame magic `"LWAL"`.
+pub const WAL_MAGIC_0: U8 = b'L'
+pub const WAL_MAGIC_1: U8 = b'W'
+pub const WAL_MAGIC_2: U8 = b'A'
+pub const WAL_MAGIC_3: U8 = b'L'
+
+/// Fixed WAL frame header size in bytes (`magic:4 + lsn:8 + payloadLen:4 + crc32c:4`).
+pub const WAL_HEADER_LEN: I64 = 20
+
+/// A single verified WAL record recovered from a log stream.
+pub struct WalRecord {
+	pub lsn: U64
+	pub payload: List[U8]
+}
+
+/// Result of scanning and validating a WAL byte stream or file during crash recovery.
+pub struct WalRecovery {
+	/// All intact, CRC32C-verified records in strictly increasing LSN order.
+	pub records: List[WalRecord]
+	/// Highest valid LSN recovered (`0` if empty).
+	pub lastLsn: U64
+	/// Exact byte prefix `[0..validBytes)` containing only intact frames (safe truncation offset).
+	pub validBytes: I64
+	/// `true` if a torn header or torn payload was encountered at the tail.
+	pub truncatedTail: Bool
+	/// Byte offset where a corrupt frame (bad magic, CRC mismatch, invalid length, or LSN regression)
+	/// was encountered, or `-1` if no corruption occurred.
+	pub corruptOffset: I64
+	/// Human-readable reason when `corruptOffset >= 0` or `truncatedTail == true`.
+	pub reason: String
+}
+
+/// Computes the canonical WAL CRC32C over `[lsn:8][payloadLen:4][payload:N]`.
+@NoGC
+pub fun ComputeWalFrameCrc(lsn: U64, payloadLen: U32, payload: Slice[U8]) -> U32 {
+	var hdr: Array[U8, 12] = Array.Zero()
+	hdr[0] = (lsn & 0xFFu64) as U8
+	hdr[1] = ((lsn >> 8u64) & 0xFFu64) as U8
+	hdr[2] = ((lsn >> 16u64) & 0xFFu64) as U8
+	hdr[3] = ((lsn >> 24u64) & 0xFFu64) as U8
+	hdr[4] = ((lsn >> 32u64) & 0xFFu64) as U8
+	hdr[5] = ((lsn >> 40u64) & 0xFFu64) as U8
+	hdr[6] = ((lsn >> 48u64) & 0xFFu64) as U8
+	hdr[7] = ((lsn >> 56u64) & 0xFFu64) as U8
+	hdr[8] = (payloadLen & 0xFFu32) as U8
+	hdr[9] = ((payloadLen >> 8u32) & 0xFFu32) as U8
+	hdr[10] = ((payloadLen >> 16u32) & 0xFFu32) as U8
+	hdr[11] = ((payloadLen >> 24u32) & 0xFFu32) as U8
+	let c0 = Crc32cUpdate(0u32, hdr.AsSlice())
+	Crc32cUpdate(c0, payload)
+}
+
+/// Appends one canonical WAL frame to `dst`, enforcing `maxRecordBytes`.
+pub fun EncodeWalFrameInto(dst: List[U8], lsn: U64, payload: Slice[U8], maxRecordBytes: I64) -> Unit ! StorageError {
+	if lsn == 0u64 {
+		return .Err(StorageError.New(.InvalidInput, "WAL LSN must be >= 1"))
+	}
+	let n = payload.Len()
+	if maxRecordBytes <= 0 {
+		return .Err(StorageError.New(.InvalidInput, "maxRecordBytes must be > 0"))
+	}
+	if n > maxRecordBytes || n > 0x7FFFFFFF {
+		return .Err(StorageError.New(.LimitExceeded, "WAL payload exceeds maxRecordBytes"))
+	}
+	let crc = ComputeWalFrameCrc(lsn, n as U32, payload)
+	dst.Reserve(WAL_HEADER_LEN + n)
+	dst.Push(WAL_MAGIC_0)
+	dst.Push(WAL_MAGIC_1)
+	dst.Push(WAL_MAGIC_2)
+	dst.Push(WAL_MAGIC_3)
+	AppendU64LE(dst, lsn)
+	AppendU32LE(dst, n as U32)
+	AppendU32LE(dst, crc)
+	if n > 0 {
+		dst.AppendSlice(payload)
+	}
+	.Ok(.())
+}
+
+/// Scans and verifies a raw WAL byte buffer from offset 0, recovering all intact records up to
+/// the last valid LSN and identifying torn tails or CRC/magic/LSN corruption without swallowing data.
+pub fun RecoverWalBytes(raw: Slice[U8], maxRecordBytes: I64) -> WalRecovery ! StorageError {
+	if maxRecordBytes <= 0 {
+		return .Err(StorageError.New(.InvalidInput, "maxRecordBytes must be > 0"))
+	}
+	let total = raw.Len()
+	let records: List[WalRecord] = []
+	var off: I64 = 0
+	var lastLsn: U64 = 0u64
+
+	for off < total {
+		let rem = total - off
+		if rem < WAL_HEADER_LEN {
+			return .Ok(WalRecovery{
+				records: records
+				lastLsn: lastLsn
+				validBytes: off
+				truncatedTail: true
+				corruptOffset: -1
+				reason: "torn WAL header at tail (" + rem.ToString() + " trailing bytes)"
+			})
+		}
+		if raw[off] != WAL_MAGIC_0 || raw[off + 1] != WAL_MAGIC_1 ||
+				raw[off + 2] != WAL_MAGIC_2 || raw[off + 3] != WAL_MAGIC_3 {
+			return .Ok(WalRecovery{
+				records: records
+				lastLsn: lastLsn
+				validBytes: off
+				truncatedTail: false
+				corruptOffset: off
+				reason: "invalid WAL frame magic at offset " + off.ToString()
+			})
+		}
+		let lsn = ReadU64LE(raw, off + 4)
+		let payloadLenU32 = ReadU32LE(raw, off + 12)
+		let payloadLen = payloadLenU32 as I64
+		let storedCrc = ReadU32LE(raw, off + 16)
+
+		if payloadLen < 0 || payloadLen > maxRecordBytes {
+			return .Ok(WalRecovery{
+				records: records
+				lastLsn: lastLsn
+				validBytes: off
+				truncatedTail: false
+				corruptOffset: off
+				reason: "WAL payloadLen exceeds maxRecordBytes at offset " + off.ToString()
+			})
+		}
+		if rem - WAL_HEADER_LEN < payloadLen {
+			return .Ok(WalRecovery{
+				records: records
+				lastLsn: lastLsn
+				validBytes: off
+				truncatedTail: true
+				corruptOffset: -1
+				reason: "torn WAL payload at offset " + off.ToString()
+			})
+		}
+		let payloadStart = off + WAL_HEADER_LEN
+		let payloadSlice = raw[payloadStart..payloadStart + payloadLen]
+		let actualCrc = ComputeWalFrameCrc(lsn, payloadLenU32, payloadSlice)
+		if actualCrc != storedCrc {
+			return .Ok(WalRecovery{
+				records: records
+				lastLsn: lastLsn
+				validBytes: off
+				truncatedTail: false
+				corruptOffset: off
+				reason: "WAL CRC32C mismatch at offset " + off.ToString()
+			})
+		}
+		if lsn == 0u64 || lsn <= lastLsn {
+			return .Ok(WalRecovery{
+				records: records
+				lastLsn: lastLsn
+				validBytes: off
+				truncatedTail: false
+				corruptOffset: off
+				reason: "WAL LSN regression or zero LSN at offset " + off.ToString()
+			})
+		}
+
+		let copied = List[U8].WithCapacity(payloadLen)
+		if payloadLen > 0 {
+			copied.AppendSlice(payloadSlice)
+		}
+		records.Push(WalRecord{ lsn: lsn; payload: copied })
+		lastLsn = lsn
+		off = payloadStart + payloadLen
+	}
+
+	.Ok(WalRecovery{
+		records: records
+		lastLsn: lastLsn
+		validBytes: off
+		truncatedTail: false
+		corruptOffset: -1
+		reason: ""
+	})
+}
+
+/// Cross-platform in-memory CRC32C WAL buffer supporting sequential append, group-commit
+/// batch append, fault injection, and deterministic recovery on all targets (including WASM/JS).
+pub struct WalMemoryLog {
+	buf: List[U8]
+	nextLsn: U64
+	maxRecordBytes: I64
+}
+
+def WalMemoryLog {
+	/// Creates an empty in-memory WAL with `maxRecordBytes` per-record cap.
+	pub fun New(maxRecordBytes: I64) -> WalMemoryLog ! StorageError {
+		if maxRecordBytes <= 0 {
+			return .Err(StorageError.New(.InvalidInput, "maxRecordBytes must be > 0"))
+		}
+		.Ok(WalMemoryLog{
+			buf: List[U8].WithCapacity(4096)
+			nextLsn: 1u64
+			maxRecordBytes: maxRecordBytes
+		})
+	}
+
+	/// Appends a single payload and returns its assigned strictly increasing LSN.
+	pub fun Append(var self, payload: Slice[U8]) -> U64 ! StorageError {
+		let lsn = self.nextLsn
+		try EncodeWalFrameInto(self.buf, lsn, payload, self.maxRecordBytes)
+		self.nextLsn = lsn + 1u64
+		.Ok(lsn)
+	}
+
+	/// Appends a batch of payloads sequentially into the log buffer and returns the last LSN.
+	pub fun AppendBatch(var self, payloads: List[List[U8]]) -> U64 ! StorageError {
+		if payloads.Len() == 0 {
+			return .Ok(self.nextLsn - 1u64)
+		}
+		var totalPayload: I64 = 0
+		var i: I64 = 0
+		for i < payloads.Len() {
+			let n = payloads[i].Len()
+			if n > self.maxRecordBytes {
+				return .Err(StorageError.New(.LimitExceeded, "WAL batch entry exceeds maxRecordBytes"))
+			}
+			totalPayload += WAL_HEADER_LEN + n
+			i += 1
+		}
+		self.buf.Reserve(totalPayload)
+		var lastLsn = self.nextLsn - 1u64
+		i = 0
+		for i < payloads.Len() {
+			let lsn = self.nextLsn
+			try EncodeWalFrameInto(self.buf, lsn, payloads[i].AsSlice(), self.maxRecordBytes)
+			self.nextLsn = lsn + 1u64
+			lastLsn = lsn
+			i += 1
+		}
+		.Ok(lastLsn)
+	}
+
+	/// Returns the raw encoded WAL bytes.
+	pub fun Bytes(self) -> Slice[U8] {
+		self.buf.AsSlice()
+	}
+
+	/// Recovers all valid records from this log buffer.
+	pub fun Recover(self) -> WalRecovery ! StorageError {
+		RecoverWalBytes(self.buf.AsSlice(), self.maxRecordBytes)
+	}
+
+	/// Clears the encoded log buffer while retaining allocated capacity (for benchmark/epoch reuse).
+	pub fun Reset(var self) {
+		self.buf.Clear()
+		self.nextLsn = 1u64
+	}
+}

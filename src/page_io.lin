@@ -1,0 +1,485 @@
+//! Cross-platform DIP storage traits (`PageIo`, `BlockStore`), deterministic in-memory
+//! fault-injecting `MemPageIo`, and `MemBlockStore` (zero OS dependencies; runs on
+//! native, `x86_64-linux`, `wasm32-wasi`, and `js-none`).
+
+import core.mem
+
+/// Copies `n` bytes from `src[srcOff..srcOff+n]` into `dst[dstOff..dstOff+n]`.
+///
+/// Caller must ensure `n >= 0`, `dstOff >= 0`, `srcOff >= 0`,
+/// `dst.Len() - dstOff >= n`, and `src.Len() - srcOff >= n`.
+@NoGC
+pub fun CopySliceIntoList(dst: List[U8], dstOff: I64, src: Slice[U8], srcOff: I64, n: I64) {
+	if n <= 0 {
+		return
+	}
+	if dstOff < 0 || srcOff < 0 || dst.Len() - dstOff < n || src.Len() - srcOff < n {
+		return
+	}
+	// SAFETY: Bounds checked above using overflow-safe subtraction (`dst.Len() - dstOff >= n`
+	// and `src.Len() - srcOff >= n`). Both backing buffers are pinned via `fixed` for the
+	// duration of `mem.Copy`.
+	fixed (dst) {
+		fixed (src) {
+			unsafe {
+				mem.Copy(dst.AsPtr() + dstOff, src.AsPtr() + srcOff, n)
+			}
+		}
+	}
+}
+
+/// Zero-fills `n` bytes in `dst[dstOff..dstOff+n]`.
+@NoGC
+pub fun ZeroListRange(dst: List[U8], dstOff: I64, n: I64) {
+	if n <= 0 {
+		return
+	}
+	if dstOff < 0 || dst.Len() - dstOff < n {
+		return
+	}
+	// SAFETY: Overflow-safe subtraction confirms `dstOff + n <= dst.Len()`,
+	// and `fixed (dst)` pins the backing buffer during `mem.Set`.
+	fixed (dst) {
+		unsafe {
+			mem.Set(dst.AsPtr() + dstOff, 0u8, n)
+		}
+	}
+}
+
+/// Resizes `dst` to exactly `targetLen` bytes without shrinking capacity (zero-initializing
+/// any newly exposed tail bytes if growing).
+pub fun EnsureListLen(dst: List[U8], targetLen: I64) {
+	if targetLen < 0 {
+		return
+	}
+	let cur = dst.Len()
+	if cur == targetLen {
+		return
+	}
+	if cur < targetLen {
+		let add = targetLen - cur
+		dst.Reserve(add)
+		// SAFETY: `Reserve(add)` ensures capacity >= `cur + add == targetLen`.
+		// `SetLen(targetLen)` followed immediately by `ZeroListRange` leaves no uninitialized bytes.
+		unsafe {
+			dst.SetLen(targetLen)
+		}
+		ZeroListRange(dst, cur, add)
+	} else {
+		// SAFETY: `targetLen < cur <= capacity`; shrinking `List[U8]` length is always valid.
+		unsafe {
+			dst.SetLen(targetLen)
+		}
+	}
+}
+
+/// Cross-platform Dependency Inversion Principle (DIP) contract for fixed-size random-access
+/// page I/O. Implemented by `MemPageIo` (cross-platform), `FilePageIo` (`HAS_FS`), and
+/// external backends such as Web IndexedDB.
+pub trait PageIo {
+	/// Returns the fixed page size in bytes (e.g. `4096` or `8192`).
+	fun PageSize(self) -> I64
+
+	/// Returns the current number of allocated pages.
+	fun PageCount(self) -> I64
+
+	/// Reads page `pageId` into `dst` (setting `dst.Len() == PageSize()`).
+	/// Reuses `dst` capacity when already large enough (0 heap allocations on hot path).
+	fun ReadPageInto(self, pageId: I64, dst: List[U8]) -> Unit ! StorageError
+
+	/// Writes exactly `PageSize()` bytes from `data` to page `pageId` (extending if needed).
+	fun WritePage(self, pageId: I64, data: Slice[U8]) -> Unit ! StorageError
+
+	/// Flushes dirty page writes to durable storage.
+	fun Sync(self) -> Unit ! StorageError
+
+	/// Truncates or extends storage to exactly `pageCount` pages.
+	fun Truncate(self, pageCount: I64) -> Unit ! StorageError
+
+	/// Closes the underlying page storage handle idempotently.
+	fun Close(self) -> Unit ! StorageError
+}
+
+/// Cross-platform DIP contract for named immutable/mutable block objects (segments, manifests,
+/// checkpoints) backed by local filesystem, IndexedDB, or object storage.
+pub trait BlockStore {
+	/// Reads the full byte payload for `key`, or `.None` if absent.
+	fun ReadBlock(self, key: String) -> ?List[U8] ! StorageError
+
+	/// Atomically writes or replaces `key` with `data`.
+	fun WriteBlock(self, key: String, data: Slice[U8]) -> Unit ! StorageError
+
+	/// Deletes `key` if present, returning `true` if a block was removed.
+	fun DeleteBlock(self, key: String) -> Bool ! StorageError
+
+	/// Lists block keys matching `prefix` in deterministic sorted order.
+	fun ListBlocks(self, prefix: String) -> List[String] ! StorageError
+
+	/// Persists pending metadata and block writes.
+	fun Sync(self) -> Unit ! StorageError
+}
+
+@When(BuildTarget.HAS_THREADS)
+struct KitLock {
+	ch: Channel[Bool]
+}
+
+@When(BuildTarget.HAS_THREADS)
+def KitLock {
+	fun New() -> KitLock {
+		let ch: Channel[Bool] = Channel[Bool].New(1)
+		_ = ch.TrySend(true)
+		KitLock{ ch: ch }
+	}
+
+	fun Lock(self) {
+		let ch = self.ch
+		_ = <-ch
+	}
+
+	fun Unlock(self) {
+		let ch = self.ch
+		_ = ch.TrySend(true)
+	}
+}
+
+@When(!BuildTarget.HAS_THREADS)
+struct KitLock {
+	dummy: Bool
+}
+
+@When(!BuildTarget.HAS_THREADS)
+def KitLock {
+	fun New() -> KitLock {
+		KitLock{ dummy: false }
+	}
+
+	fun Lock(self) {}
+
+	fun Unlock(self) {}
+}
+
+struct MemPageState {
+	pageSize: I64
+	data: List[U8]
+	closed: Bool
+	syncCount: I64
+	failNextSync: Bool
+	shortWriteBytes: I64
+}
+
+/// Deterministic in-memory `PageIo` implementation with power-loss / corruption fault injection.
+///
+/// Safe across all targets (`native`, `x86_64-linux`, `wasm32-wasi`, `js-none`) and thread-safe
+/// when `BuildTarget.HAS_THREADS` is enabled.
+pub struct MemPageIo {
+	state: ^MemPageState
+	lock: KitLock
+}
+
+def MemPageIo {
+	/// Creates an empty `MemPageIo` with the given power-of-two `pageSize`.
+	pub fun New(pageSize: I64) -> MemPageIo ! StorageError {
+		try ValidatePageSize(pageSize)
+		.Ok(MemPageIo{
+			state: box MemPageState{
+				pageSize: pageSize
+				data: List[U8].WithCapacity(pageSize * 4)
+				closed: false
+				syncCount: 0
+				failNextSync: false
+				shortWriteBytes: -1
+			}
+			lock: KitLock.New()
+		})
+	}
+
+	/// Creates a `MemPageIo` pre-populated from raw bytes (length must be a multiple of `pageSize`).
+	pub fun FromBytes(pageSize: I64, raw: Slice[U8]) -> MemPageIo ! StorageError {
+		try ValidatePageSize(pageSize)
+		if raw.Len() % pageSize != 0 {
+			return .Err(StorageError.New(.Corrupt, "raw byte length is not aligned to pageSize"))
+		}
+		let buf = List[U8].WithCapacity(raw.Len())
+		buf.AppendSlice(raw)
+		.Ok(MemPageIo{
+			state: box MemPageState{
+				pageSize: pageSize
+				data: buf
+				closed: false
+				syncCount: 0
+				failNextSync: false
+				shortWriteBytes: -1
+			}
+			lock: KitLock.New()
+		})
+	}
+
+	/// Injects a one-shot simulated power failure on the next `WritePage`: writes only
+	/// `partialBytes` (`0 <= partialBytes < pageSize`) and then returns `StorageErrorKind.Io`.
+	pub fun InjectShortWrite(self, partialBytes: I64) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).shortWriteBytes = partialBytes
+	}
+
+	/// Injects a one-shot `StorageErrorKind.Io` error on the next `Sync` call.
+	pub fun FailNextSync(self) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).failNextSync = true
+	}
+
+	/// Clears any pending injected faults.
+	pub fun ClearFaults(self) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).failNextSync = false
+		(*self.state).shortWriteBytes = -1
+	}
+
+	/// Flips bits at `(pageId, offset)` by `xorMask` to test CRC / integrity verification.
+	pub fun CorruptByte(self, pageId: I64, offset: I64, xorMask: U8) -> Unit ! StorageError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let ps = (*self.state).pageSize
+		if pageId < 0 || offset < 0 || offset >= ps {
+			return .Err(StorageError.New(.OutOfRange, "corrupt offset out of range"))
+		}
+		let pos = pageId * ps + offset
+		if pos < 0 || pos >= (*self.state).data.Len() {
+			return .Err(StorageError.New(.OutOfRange, "corrupt pageId out of range"))
+		}
+		(*self.state).data[pos] = (*self.state).data[pos] ^ xorMask
+		.Ok(.())
+	}
+
+	/// Truncates raw backing bytes to an arbitrary (possibly unaligned) length to simulate torn crash tail.
+	pub fun TruncateRawBytes(self, newByteLen: I64) -> Unit ! StorageError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		if newByteLen < 0 || newByteLen > (*self.state).data.Len() {
+			return .Err(StorageError.New(.OutOfRange, "invalid raw truncation length"))
+		}
+		EnsureListLen((*self.state).data, newByteLen)
+		.Ok(.())
+	}
+
+	/// Returns a copy of the entire raw backing byte buffer for snapshot comparison.
+	pub fun SnapshotBytes(self) -> List[U8] {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let out = List[U8].WithCapacity((*self.state).data.Len())
+		out.AppendSlice((*self.state).data.AsSlice())
+		out
+	}
+
+	/// Returns how many times `Sync` has succeeded.
+	pub fun SyncCount(self) -> I64 {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).syncCount
+	}
+}
+
+def MemPageIo: PageIo {
+	pub fun PageSize(self) -> I64 {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).pageSize
+	}
+
+	pub fun PageCount(self) -> I64 {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let ps = (*self.state).pageSize
+		(*self.state).data.Len() / ps
+	}
+
+	pub fun ReadPageInto(self, pageId: I64, dst: List[U8]) -> Unit ! StorageError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		if (*self.state).closed {
+			return .Err(StorageError.New(.Closed, "MemPageIo is closed"))
+		}
+		let ps = (*self.state).pageSize
+		let totalBytes = (*self.state).data.Len()
+		if pageId < 0 || pageId > totalBytes / ps {
+			return .Err(StorageError.New(.OutOfRange, "pageId out of bounds"))
+		}
+		let off = pageId * ps
+		if totalBytes - off < ps {
+			return .Err(StorageError.New(.Corrupt, "page truncated / short read"))
+		}
+		EnsureListLen(dst, ps)
+		CopySliceIntoList(dst, 0, (*self.state).data.AsSlice(), off, ps)
+		.Ok(.())
+	}
+
+	pub fun WritePage(self, pageId: I64, data: Slice[U8]) -> Unit ! StorageError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		if (*self.state).closed {
+			return .Err(StorageError.New(.Closed, "MemPageIo is closed"))
+		}
+		let ps = (*self.state).pageSize
+		if data.Len() != ps {
+			return .Err(StorageError.New(.InvalidInput, "WritePage data length != pageSize"))
+		}
+		if pageId < 0 || pageId >= MAX_POOL_FRAMES {
+			return .Err(StorageError.New(.OutOfRange, "pageId out of allowed range"))
+		}
+		let needed = (pageId + 1) * ps
+		if (*self.state).data.Len() < needed {
+			EnsureListLen((*self.state).data, needed)
+		}
+		let off = pageId * ps
+		let partial = (*self.state).shortWriteBytes
+		if partial >= 0 {
+			(*self.state).shortWriteBytes = -1
+			let toWrite = if partial > ps { ps } else { partial }
+			if toWrite > 0 {
+				CopySliceIntoList((*self.state).data, off, data, 0, toWrite)
+			}
+			return .Err(StorageError.New(.Io, "injected torn short write"))
+		}
+		CopySliceIntoList((*self.state).data, off, data, 0, ps)
+		.Ok(.())
+	}
+
+	pub fun Sync(self) -> Unit ! StorageError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		if (*self.state).closed {
+			return .Err(StorageError.New(.Closed, "MemPageIo is closed"))
+		}
+		if (*self.state).failNextSync {
+			(*self.state).failNextSync = false
+			return .Err(StorageError.New(.Io, "injected sync failure"))
+		}
+		(*self.state).syncCount += 1
+		.Ok(.())
+	}
+
+	pub fun Truncate(self, pageCount: I64) -> Unit ! StorageError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		if (*self.state).closed {
+			return .Err(StorageError.New(.Closed, "MemPageIo is closed"))
+		}
+		if pageCount < 0 || pageCount > MAX_POOL_FRAMES {
+			return .Err(StorageError.New(.OutOfRange, "invalid truncate pageCount"))
+		}
+		let targetBytes = pageCount * (*self.state).pageSize
+		EnsureListLen((*self.state).data, targetBytes)
+		.Ok(.())
+	}
+
+	pub fun Close(self) -> Unit ! StorageError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).closed = true
+		.Ok(.())
+	}
+}
+
+struct MemBlockState {
+	blocks: Map[String, List[U8]]
+	syncCount: I64
+}
+
+/// Thread-safe cross-platform in-memory `BlockStore` implementation.
+pub struct MemBlockStore {
+	state: ^MemBlockState
+	lock: KitLock
+}
+
+def MemBlockStore {
+	pub fun New() -> MemBlockStore {
+		MemBlockStore{
+			state: box MemBlockState{ blocks: [:]; syncCount: 0 }
+			lock: KitLock.New()
+		}
+	}
+}
+
+fun SortStringsInsertion(items: List[String]) {
+	var i: I64 = 1
+	let n = items.Len()
+	for i < n {
+		let cur = items[i]
+		var j = i - 1
+		for j >= 0 && CompareBytes(items[j].Bytes(), cur.Bytes()) > 0 {
+			items[j + 1] = items[j]
+			j -= 1
+		}
+		items[j + 1] = cur
+		i += 1
+	}
+}
+
+def MemBlockStore: BlockStore {
+	pub fun ReadBlock(self, key: String) -> ?List[U8] ! StorageError {
+		if key.Len() == 0 || PathHasNul(key) {
+			return .Err(StorageError.New(.InvalidInput, "invalid block key"))
+		}
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		match (*self.state).blocks.Get(key) {
+			.Some(raw) => {
+				let copy = List[U8].WithCapacity(raw.Len())
+				copy.AppendSlice(raw.AsSlice())
+				.Ok(.Some(copy))
+			}
+			.None => .Ok(.None)
+		}
+	}
+
+	pub fun WriteBlock(self, key: String, data: Slice[U8]) -> Unit ! StorageError {
+		if key.Len() == 0 || PathHasNul(key) {
+			return .Err(StorageError.New(.InvalidInput, "invalid block key"))
+		}
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let copy = List[U8].WithCapacity(data.Len())
+		copy.AppendSlice(data)
+		(*self.state).blocks.Set(key, copy)
+		.Ok(.())
+	}
+
+	pub fun DeleteBlock(self, key: String) -> Bool ! StorageError {
+		if key.Len() == 0 || PathHasNul(key) {
+			return .Err(StorageError.New(.InvalidInput, "invalid block key"))
+		}
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		if (*self.state).blocks.Has(key) {
+			_ = (*self.state).blocks.Delete(key)
+			return .Ok(true)
+		}
+		.Ok(false)
+	}
+
+	pub fun ListBlocks(self, prefix: String) -> List[String] ! StorageError {
+		if PathHasNul(prefix) {
+			return .Err(StorageError.New(.InvalidInput, "invalid block prefix"))
+		}
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let out: List[String] = []
+		for k in (*self.state).blocks.Keys() {
+			if prefix.Len() == 0 || k.StartsWith(prefix) {
+				out.Push(k)
+			}
+		}
+		SortStringsInsertion(out)
+		.Ok(out)
+	}
+
+	pub fun Sync(self) -> Unit ! StorageError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).syncCount += 1
+		.Ok(.())
+	}
+}

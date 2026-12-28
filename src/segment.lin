@@ -1,0 +1,441 @@
+//! Immutable sorted KV Segment (`SegmentWriter`, `SegmentReader`) with sparse tail index,
+//! dual CRC32C checksums, Tombstone markers, and K-way merge `CompactSegments`.
+//!
+//! Binary layout (all little-endian):
+//! ```text
+//! Data Region  : [keyLen:4][valLen:4][flags:1 (0=Put, 1=Tombstone)][key][val] * entryCount
+//! Index Region : [entryOffset:8][keyLen:4][key] * indexCount   (at indexOffset)
+//! Footer (32B) : [indexOffset:8][entryCount:8][indexCount:4][dataCrc32c:4][footerCrc32c:4][magic:4="LSEG"]
+//! ```
+
+/// 4-byte segment footer magic `"LSEG"`.
+pub const SEGMENT_MAGIC_0: U8 = b'L'
+pub const SEGMENT_MAGIC_1: U8 = b'S'
+pub const SEGMENT_MAGIC_2: U8 = b'E'
+pub const SEGMENT_MAGIC_3: U8 = b'G'
+
+/// Fixed 32-byte segment footer length.
+pub const SEGMENT_FOOTER_LEN: I64 = 32
+
+/// Record flag: live key-value entry.
+pub const SEGMENT_FLAG_PUT: U8 = 0u8
+
+/// Record flag: deletion tombstone marker.
+pub const SEGMENT_FLAG_TOMBSTONE: U8 = 1u8
+
+/// Decoded segment record returned by `ScanAll`.
+pub struct SegmentEntry {
+	pub key: List[U8]
+	pub value: List[U8]
+	pub isTombstone: Bool
+}
+
+/// Point-lookup outcome returned by `SegmentReader.Get`.
+pub enum SegmentLookup {
+	Found(Slice[U8])
+	Tombstone
+	NotFound
+}
+
+struct SparseIndexEntry {
+	offset: I64
+	key: List[U8]
+}
+
+/// Builder for an immutable sorted KV segment with sparse index and CRC32C integrity footer.
+pub struct SegmentWriter {
+	data: List[U8]
+	sparse: List[SparseIndexEntry]
+	lastKey: List[U8]
+	hasLastKey: Bool
+	entryCount: I64
+	indexInterval: I64
+	maxEntryBytes: I64
+	finished: Bool
+}
+
+def SegmentWriter {
+	/// Creates a new `SegmentWriter` indexing every `indexInterval` records.
+	pub fun New(indexInterval: I64, maxEntryBytes: I64) -> SegmentWriter ! StorageError {
+		if indexInterval <= 0 {
+			return .Err(StorageError.New(.InvalidInput, "indexInterval must be > 0"))
+		}
+		if maxEntryBytes <= 0 {
+			return .Err(StorageError.New(.InvalidInput, "maxEntryBytes must be > 0"))
+		}
+		.Ok(SegmentWriter{
+			data: List[U8].WithCapacity(4096)
+			sparse: []
+			lastKey: []
+			hasLastKey: false
+			entryCount: 0
+			indexInterval: indexInterval
+			maxEntryBytes: maxEntryBytes
+			finished: false
+		})
+	}
+
+	/// Creates a `SegmentWriter` with default sparse stride (16) and 16 MiB entry cap.
+	pub fun Default() -> SegmentWriter {
+		match SegmentWriter.New(DEFAULT_SEGMENT_INDEX_INTERVAL, DEFAULT_MAX_SEGMENT_ENTRY_BYTES) {
+			.Ok(w) => w
+			.Err(_) => panic "SegmentWriter.Default constants must be valid"
+		}
+	}
+
+	fun AppendRecord(var self, key: Slice[U8], value: Slice[U8], flags: U8) -> Unit ! StorageError {
+		if self.finished {
+			return .Err(StorageError.New(.Closed, "SegmentWriter already finished"))
+		}
+		if key.Len() <= 0 || key.Len() > self.maxEntryBytes {
+			return .Err(StorageError.New(.InvalidInput, "segment key length out of bounds"))
+		}
+		if value.Len() > self.maxEntryBytes {
+			return .Err(StorageError.New(.LimitExceeded, "segment value exceeds maxEntryBytes"))
+		}
+		if self.hasLastKey && CompareBytes(key, self.lastKey.AsSlice()) <= 0 {
+			return .Err(StorageError.New(.InvalidInput, "segment keys must be strictly ascending"))
+		}
+		let recOffset = self.data.Len()
+		if self.entryCount % self.indexInterval == 0 {
+			let idxKey = List[U8].WithCapacity(key.Len())
+			idxKey.AppendSlice(key)
+			self.sparse.Push(SparseIndexEntry{ offset: recOffset; key: idxKey })
+		}
+		self.data.Reserve(9 + key.Len() + value.Len())
+		AppendU32LE(self.data, key.Len() as U32)
+		AppendU32LE(self.data, value.Len() as U32)
+		self.data.Push(flags)
+		self.data.AppendSlice(key)
+		if value.Len() > 0 {
+			self.data.AppendSlice(value)
+		}
+		self.lastKey.Clear()
+		self.lastKey.AppendSlice(key)
+		self.hasLastKey = true
+		self.entryCount += 1
+		.Ok(.())
+	}
+
+	/// Appends a live key-value entry (keys must be inserted in strictly ascending byte order).
+	pub fun Put(var self, key: Slice[U8], value: Slice[U8]) -> Unit ! StorageError {
+		self.AppendRecord(key, value, SEGMENT_FLAG_PUT)
+	}
+
+	/// Appends a Tombstone deletion marker for `key` (strictly ascending byte order).
+	pub fun Delete(var self, key: Slice[U8]) -> Unit ! StorageError {
+		let empty: List[U8] = []
+		self.AppendRecord(key, empty.AsSlice(), SEGMENT_FLAG_TOMBSTONE)
+	}
+
+	/// Finalizes the segment by appending the sparse index block and CRC32C-verified 32B footer.
+	pub fun Finish(var self) -> List[U8] ! StorageError {
+		if self.finished {
+			return .Err(StorageError.New(.Closed, "SegmentWriter already finished"))
+		}
+		self.finished = true
+		let indexOffset = self.data.Len()
+		let dataCrc = Crc32c(self.data.AsSlice())
+
+		// Append sparse index entries.
+		var i: I64 = 0
+		for i < self.sparse.Len() {
+			let se = self.sparse[i]
+			AppendU64LE(self.data, se.offset as U64)
+			AppendU32LE(self.data, se.key.Len() as U32)
+			self.data.AppendSlice(se.key.AsSlice())
+			i += 1
+		}
+
+		// Footer prefix: [indexOffset:8][entryCount:8][indexCount:4][dataCrc32c:4]
+		AppendU64LE(self.data, indexOffset as U64)
+		AppendU64LE(self.data, self.entryCount as U64)
+		AppendU32LE(self.data, self.sparse.Len() as U32)
+		AppendU32LE(self.data, dataCrc)
+
+		// footerCrc32c covers [indexOffset .. current end] (entire index block + first 24 footer bytes).
+		let footerCrc = Crc32c(self.data.AsSlice()[indexOffset..self.data.Len()])
+		AppendU32LE(self.data, footerCrc)
+		self.data.Push(SEGMENT_MAGIC_0)
+		self.data.Push(SEGMENT_MAGIC_1)
+		self.data.Push(SEGMENT_MAGIC_2)
+		self.data.Push(SEGMENT_MAGIC_3)
+
+		.Ok(self.data)
+	}
+}
+
+/// Verified read-only handle over an immutable sorted KV segment with sparse binary-search lookup.
+pub struct SegmentReader {
+	raw: List[U8]
+	indexOffset: I64
+	entryCount: I64
+	sparse: List[SparseIndexEntry]
+	maxEntryBytes: I64
+}
+
+def SegmentReader {
+	/// Validates footer magic, dual CRC32C checksums, and sparse index offsets, returning a reader.
+	pub fun Open(rawBytes: Slice[U8], maxEntryBytes: I64) -> SegmentReader ! StorageError {
+		if maxEntryBytes <= 0 {
+			return .Err(StorageError.New(.InvalidInput, "maxEntryBytes must be > 0"))
+		}
+		let total = rawBytes.Len()
+		if total < SEGMENT_FOOTER_LEN {
+			return .Err(StorageError.New(.Corrupt, "segment smaller than 32-byte footer"))
+		}
+		let footerOff = total - SEGMENT_FOOTER_LEN
+		if rawBytes[footerOff + 28] != SEGMENT_MAGIC_0 ||
+				rawBytes[footerOff + 29] != SEGMENT_MAGIC_1 ||
+				rawBytes[footerOff + 30] != SEGMENT_MAGIC_2 ||
+				rawBytes[footerOff + 31] != SEGMENT_MAGIC_3 {
+			return .Err(StorageError.New(.Corrupt, "invalid segment footer magic"))
+		}
+		let indexOffsetU64 = ReadU64LE(rawBytes, footerOff)
+		let entryCountU64 = ReadU64LE(rawBytes, footerOff + 8)
+		let indexCountU32 = ReadU32LE(rawBytes, footerOff + 16)
+		let storedDataCrc = ReadU32LE(rawBytes, footerOff + 20)
+		let storedFooterCrc = ReadU32LE(rawBytes, footerOff + 24)
+
+		if indexOffsetU64 > footerOff as U64 {
+			return .Err(StorageError.New(.Corrupt, "segment indexOffset out of bounds"))
+		}
+		let indexOffset = indexOffsetU64 as I64
+		let entryCount = entryCountU64 as I64
+		let indexCount = indexCountU32 as I64
+		if entryCount < 0 || indexCount < 0 {
+			return .Err(StorageError.New(.Corrupt, "negative segment counts"))
+		}
+
+		// Verify footer+index CRC32C and data region CRC32C before parsing any entries.
+		let actualFooterCrc = Crc32c(rawBytes[indexOffset..footerOff + 24])
+		if actualFooterCrc != storedFooterCrc {
+			return .Err(StorageError.New(.Corrupt, "segment footer/index CRC32C mismatch"))
+		}
+		let actualDataCrc = Crc32c(rawBytes[0..indexOffset])
+		if actualDataCrc != storedDataCrc {
+			return .Err(StorageError.New(.Corrupt, "segment data CRC32C mismatch"))
+		}
+
+		// Parse sparse index entries strictly within [indexOffset..footerOff).
+		let sparse = List[SparseIndexEntry].WithCapacity(indexCount)
+		var pos = indexOffset
+		var idx: I64 = 0
+		var prevOffset: I64 = -1
+		for idx < indexCount {
+			if footerOff - pos < 12 {
+				return .Err(StorageError.New(.Corrupt, "truncated sparse index entry"))
+			}
+			let recOffU64 = ReadU64LE(rawBytes, pos)
+			let keyLen = ReadU32LE(rawBytes, pos + 8) as I64
+			pos += 12
+			if keyLen <= 0 || keyLen > maxEntryBytes || footerOff - pos < keyLen {
+				return .Err(StorageError.New(.Corrupt, "corrupt sparse index key length"))
+			}
+			if recOffU64 >= indexOffset as U64 {
+				return .Err(StorageError.New(.Corrupt, "sparse index record offset out of data region"))
+			}
+			let recOff = recOffU64 as I64
+			if recOff <= prevOffset {
+				return .Err(StorageError.New(.Corrupt, "sparse index offsets not strictly ascending"))
+			}
+			let k = List[U8].WithCapacity(keyLen)
+			k.AppendSlice(rawBytes[pos..pos + keyLen])
+			sparse.Push(SparseIndexEntry{ offset: recOff; key: k })
+			prevOffset = recOff
+			pos += keyLen
+			idx += 1
+		}
+		if pos != footerOff {
+			return .Err(StorageError.New(.Corrupt, "trailing garbage inside sparse index block"))
+		}
+
+		let owned = List[U8].WithCapacity(total)
+		owned.AppendSlice(rawBytes)
+		.Ok(SegmentReader{
+			raw: owned
+			indexOffset: indexOffset
+			entryCount: entryCount
+			sparse: sparse
+			maxEntryBytes: maxEntryBytes
+		})
+	}
+
+	/// Returns total number of records (including tombstones) stored in this segment.
+	pub fun EntryCount(self) -> I64 {
+		self.entryCount
+	}
+
+	/// Returns total number of sparse index anchor entries.
+	pub fun IndexCount(self) -> I64 {
+		self.sparse.Len()
+	}
+
+	/// Looks up `key` via binary search over the sparse index followed by bounded linear scan
+	/// (zero heap allocations on lookup!).
+	pub fun Get(self, key: Slice[U8]) -> SegmentLookup ! StorageError {
+		if self.entryCount == 0 || self.sparse.Len() == 0 {
+			return .Ok(.NotFound)
+		}
+		// Binary search for rightmost sparse anchor with anchor.key <= key.
+		var lo: I64 = 0
+		var hi = self.sparse.Len() - 1
+		var blockIdx: I64 = -1
+		for lo <= hi {
+			let mid = lo + (hi - lo) / 2
+			let cmp = CompareBytes(self.sparse[mid].key.AsSlice(), key)
+			if cmp <= 0 {
+				blockIdx = mid
+				lo = mid + 1
+			} else {
+				hi = mid - 1
+			}
+		}
+		if blockIdx < 0 {
+			return .Ok(.NotFound)
+		}
+		let startOff = self.sparse[blockIdx].offset
+		let endOff = if blockIdx + 1 < self.sparse.Len() {
+			self.sparse[blockIdx + 1].offset
+		} else {
+			self.indexOffset
+		}
+		let raw = self.raw.AsSlice()
+		var pos = startOff
+		for pos < endOff {
+			if endOff - pos < 9 {
+				return .Err(StorageError.New(.Corrupt, "truncated record header during Get"))
+			}
+			let keyLen = ReadU32LE(raw, pos) as I64
+			let valLen = ReadU32LE(raw, pos + 4) as I64
+			let flags = raw[pos + 8]
+			pos += 9
+			if keyLen <= 0 || keyLen > self.maxEntryBytes || valLen < 0 || valLen > self.maxEntryBytes {
+				return .Err(StorageError.New(.Corrupt, "invalid record lengths during Get"))
+			}
+			if endOff - pos < keyLen || endOff - pos - keyLen < valLen {
+				return .Err(StorageError.New(.Corrupt, "truncated record body during Get"))
+			}
+			let recKey = raw[pos..pos + keyLen]
+			let valStart = pos + keyLen
+			let cmp = CompareBytes(recKey, key)
+			if cmp == 0 {
+				if flags == SEGMENT_FLAG_TOMBSTONE {
+					return .Ok(.Tombstone)
+				}
+				if flags != SEGMENT_FLAG_PUT {
+					return .Err(StorageError.New(.Corrupt, "unknown segment record flag"))
+				}
+				return .Ok(.Found(raw[valStart..valStart + valLen]))
+			}
+			if cmp > 0 {
+				return .Ok(.NotFound)
+			}
+			pos = valStart + valLen
+		}
+		.Ok(.NotFound)
+	}
+
+	/// Decodes all records in sorted order.
+	pub fun ScanAll(self) -> List[SegmentEntry] ! StorageError {
+		let out = List[SegmentEntry].WithCapacity(self.entryCount)
+		let raw = self.raw.AsSlice()
+		let limit = self.indexOffset
+		var pos: I64 = 0
+		for pos < limit {
+			if limit - pos < 9 {
+				return .Err(StorageError.New(.Corrupt, "truncated record header during ScanAll"))
+			}
+			let keyLen = ReadU32LE(raw, pos) as I64
+			let valLen = ReadU32LE(raw, pos + 4) as I64
+			let flags = raw[pos + 8]
+			pos += 9
+			if keyLen <= 0 || keyLen > self.maxEntryBytes || valLen < 0 || valLen > self.maxEntryBytes {
+				return .Err(StorageError.New(.Corrupt, "invalid record lengths during ScanAll"))
+			}
+			if limit - pos < keyLen || limit - pos - keyLen < valLen {
+				return .Err(StorageError.New(.Corrupt, "truncated record body during ScanAll"))
+			}
+			if flags != SEGMENT_FLAG_PUT && flags != SEGMENT_FLAG_TOMBSTONE {
+				return .Err(StorageError.New(.Corrupt, "unknown segment record flag"))
+			}
+			let k = List[U8].WithCapacity(keyLen)
+			k.AppendSlice(raw[pos..pos + keyLen])
+			let v = List[U8].WithCapacity(valLen)
+			if valLen > 0 {
+				v.AppendSlice(raw[pos + keyLen..pos + keyLen + valLen])
+			}
+			out.Push(SegmentEntry{ key: k; value: v; isTombstone: flags == SEGMENT_FLAG_TOMBSTONE })
+			pos += keyLen + valLen
+		}
+		.Ok(out)
+	}
+}
+
+/// Multi-way merge compaction across `readers` ordered **newest-first** (`readers[0]` wins
+/// on key collision). Drops superseded older versions and optionally drops Tombstone markers
+/// when `dropTombstones == true` (bottom-level compaction).
+pub fun CompactSegments(
+	readers: List[SegmentReader],
+	dropTombstones: Bool,
+	indexInterval: I64,
+	maxEntryBytes: I64,
+) -> List[U8] ! StorageError {
+	let k = readers.Len()
+	var writer = try SegmentWriter.New(indexInterval, maxEntryBytes)
+	if k == 0 {
+		return writer.Finish()
+	}
+	let lists = List[List[SegmentEntry]].WithCapacity(k)
+	let cursors = List[I64].WithCapacity(k)
+	var i: I64 = 0
+	for i < k {
+		lists.Push(try readers[i].ScanAll())
+		cursors.Push(0)
+		i += 1
+	}
+
+	for true {
+		// Find the smallest key across all active cursors; ties broken by lowest reader index (newest!).
+		var bestIdx: I64 = -1
+		i = 0
+		for i < k {
+			let cur = cursors[i]
+			if cur < lists[i].Len() {
+				if bestIdx < 0 {
+					bestIdx = i
+				} else {
+					let cmp = CompareBytes(lists[i][cur].key.AsSlice(), lists[bestIdx][cursors[bestIdx]].key.AsSlice())
+					if cmp < 0 {
+						bestIdx = i
+					}
+				}
+			}
+			i += 1
+		}
+		if bestIdx < 0 {
+			break
+		}
+		let winner = lists[bestIdx][cursors[bestIdx]]
+		// Advance all cursors sharing this exact key (dropping superseded older versions).
+		i = 0
+		for i < k {
+			let cur = cursors[i]
+			if cur < lists[i].Len() {
+				if CompareBytes(lists[i][cur].key.AsSlice(), winner.key.AsSlice()) == 0 {
+					cursors[i] = cur + 1
+				}
+			}
+			i += 1
+		}
+		if winner.isTombstone {
+			if !dropTombstones {
+				try writer.Delete(winner.key.AsSlice())
+			}
+		} else {
+			try writer.Put(winner.key.AsSlice(), winner.value.AsSlice())
+		}
+	}
+
+	writer.Finish()
+}

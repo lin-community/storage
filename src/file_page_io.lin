@@ -1,0 +1,319 @@
+//! Native filesystem random-access `PageIo` implementation (`FilePageIo`), isolated behind
+//! `@file:When(BuildTarget.HAS_FS)` so core storage algorithms remain 100% portable to `js-none`
+//! and browser WASM targets.
+
+@file:When(BuildTarget.HAS_FS)
+
+import std.fs
+import std.io
+
+struct FilePageState {
+	path: String
+	pageSize: I64
+	pageCount: I64
+	file: fs.File
+	closed: Bool
+}
+
+fun OpenOrCreatePageFile(path: String) -> fs.File ! StorageError {
+	match fs.File.OpenWith(path, .{ read: true; write: true }) {
+		.Ok(f) => .Ok(f)
+		.Err(e) => {
+			if e.kind == .NotFound {
+				match fs.File.OpenWith(path, .{
+					read: true
+					write: true
+					create: true
+					truncate: true
+				}) {
+					.Ok(nf) => .Ok(nf)
+					.Err(ce) => .Err(StorageError.New(.Io, "create page file failed: " + ce.ToString()))
+				}
+			} else {
+				.Err(StorageError.New(.Io, "open page file failed: " + e.ToString()))
+			}
+		}
+	}
+}
+
+fun WriteAllToFile(var file: fs.File, data: Slice[U8]) -> Unit ! StorageError {
+	let total = data.Len()
+	var written: I64 = 0
+	for written < total {
+		match file.Write(data[written..total]) {
+			.Ok(n) => {
+				if n <= 0 {
+					return .Err(StorageError.New(.Io, "short write in FilePageIo"))
+				}
+				written += n
+			}
+			.Err(e) => {
+				if e.kind == .Interrupted {
+					continue
+				}
+				return .Err(StorageError.New(.Io, "file write failed: " + e.ToString()))
+			}
+		}
+	}
+	.Ok(.())
+}
+
+fun ReadExactFromFile(var file: fs.File, dst: List[U8], count: I64) -> Unit ! StorageError {
+	dst.Clear()
+	dst.Reserve(count)
+	var readTotal: I64 = 0
+	for readTotal < count {
+		let rem = count - readTotal
+		match file.Read(dst, rem) {
+			.Ok(n) => {
+				if n == 0 {
+					return .Err(StorageError.New(.Corrupt, "unexpected EOF while reading page"))
+				}
+				readTotal += n
+			}
+			.Err(e) => {
+				if e.kind == .Interrupted {
+					continue
+				}
+				return .Err(StorageError.New(.Io, "file read failed: " + e.ToString()))
+			}
+		}
+	}
+	.Ok(.())
+}
+
+/// Durable OS-file backed `PageIo` implementation using `std.fs` with strict path validation.
+pub struct FilePageIo {
+	state: ^FilePageState
+	lock: KitLock
+}
+
+def FilePageIo {
+	/// Opens or creates a page-aligned storage file at `path` with fixed `pageSize`.
+	///
+	/// Rejects empty paths, NUL bytes, non-power-of-two page sizes, and unaligned existing files.
+	pub fun Open(path: String, pageSize: I64) -> FilePageIo ! StorageError {
+		try ValidatePageSize(pageSize)
+		if path.Len() == 0 || PathHasNul(path) {
+			return .Err(StorageError.New(.InvalidInput, "invalid file path (empty or contains NUL)"))
+		}
+		let f = try OpenOrCreatePageFile(path)
+		let meta = match fs.Stat(path) {
+			.Ok(m) => m
+			.Err(e) => {
+				var fc = f
+				fc.Close()
+				return .Err(StorageError.New(.Io, "stat page file failed: " + e.ToString()))
+			}
+		}
+		if meta.isDir {
+			var fc = f
+			fc.Close()
+			return .Err(StorageError.New(.InvalidInput, "page path is a directory"))
+		}
+		if meta.size % pageSize != 0 {
+			var fc = f
+			fc.Close()
+			return .Err(StorageError.New(.Corrupt, "page file size is not a multiple of pageSize"))
+		}
+		.Ok(FilePageIo{
+			state: box FilePageState{
+				path: path
+				pageSize: pageSize
+				pageCount: meta.size / pageSize
+				file: f
+				closed: false
+			}
+			lock: KitLock.New()
+		})
+	}
+}
+
+def FilePageIo: PageIo {
+	pub fun PageSize(self) -> I64 {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).pageSize
+	}
+
+	pub fun PageCount(self) -> I64 {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).pageCount
+	}
+
+	pub fun ReadPageInto(self, pageId: I64, dst: List[U8]) -> Unit ! StorageError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		if (*self.state).closed {
+			return .Err(StorageError.New(.Closed, "FilePageIo is closed"))
+		}
+		let ps = (*self.state).pageSize
+		if pageId < 0 || pageId >= (*self.state).pageCount {
+			return .Err(StorageError.New(.OutOfRange, "pageId out of bounds"))
+		}
+		let off = pageId * ps
+		var f = (*self.state).file
+		match f.Seek(io.SeekFrom.Start(off)) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(StorageError.New(.Io, "seek failed: " + e.ToString()))
+		}
+		try ReadExactFromFile(var f, dst, ps)
+		.Ok(.())
+	}
+
+	pub fun WritePage(self, pageId: I64, data: Slice[U8]) -> Unit ! StorageError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		if (*self.state).closed {
+			return .Err(StorageError.New(.Closed, "FilePageIo is closed"))
+		}
+		let ps = (*self.state).pageSize
+		if data.Len() != ps {
+			return .Err(StorageError.New(.InvalidInput, "WritePage data length != pageSize"))
+		}
+		if pageId < 0 || pageId >= MAX_POOL_FRAMES {
+			return .Err(StorageError.New(.OutOfRange, "pageId out of allowed range"))
+		}
+		var f = (*self.state).file
+		// Zero-fill any gap pages when extending beyond current pageCount.
+		if pageId > (*self.state).pageCount {
+			let zeroPage = List[U8].WithCapacity(ps)
+			EnsureListLen(zeroPage, ps)
+			let gapOff = (*self.state).pageCount * ps
+			match f.Seek(io.SeekFrom.Start(gapOff)) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(StorageError.New(.Io, "seek for gap fill failed: " + e.ToString()))
+			}
+			var p = (*self.state).pageCount
+			for p < pageId {
+				try WriteAllToFile(var f, zeroPage.AsSlice())
+				p += 1
+			}
+		}
+		let off = pageId * ps
+		match f.Seek(io.SeekFrom.Start(off)) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(StorageError.New(.Io, "seek for write failed: " + e.ToString()))
+		}
+		try WriteAllToFile(var f, data)
+		if pageId + 1 > (*self.state).pageCount {
+			(*self.state).pageCount = pageId + 1
+		}
+		.Ok(.())
+	}
+
+	pub fun Sync(self) -> Unit ! StorageError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		if (*self.state).closed {
+			return .Err(StorageError.New(.Closed, "FilePageIo is closed"))
+		}
+		var f = (*self.state).file
+		match f.Sync() {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(StorageError.New(.Io, "sync failed: " + e.ToString()))
+		}
+	}
+
+	pub fun Truncate(self, pageCount: I64) -> Unit ! StorageError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		if (*self.state).closed {
+			return .Err(StorageError.New(.Closed, "FilePageIo is closed"))
+		}
+		if pageCount < 0 || pageCount > MAX_POOL_FRAMES {
+			return .Err(StorageError.New(.OutOfRange, "invalid truncate pageCount"))
+		}
+		let ps = (*self.state).pageSize
+		let cur = (*self.state).pageCount
+		if pageCount == cur {
+			return .Ok(.())
+		}
+		var f = (*self.state).file
+		if pageCount > cur {
+			let zeroPage = List[U8].WithCapacity(ps)
+			EnsureListLen(zeroPage, ps)
+			match f.Seek(io.SeekFrom.Start(cur * ps)) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(StorageError.New(.Io, "seek for extend failed: " + e.ToString()))
+			}
+			var p = cur
+			for p < pageCount {
+				try WriteAllToFile(var f, zeroPage.AsSlice())
+				p += 1
+			}
+			(*self.state).pageCount = pageCount
+			return .Ok(.())
+		}
+		// Shrink atomically via sibling temp file + Sync + Rename + reopen.
+		let tmpPath = (*self.state).path + ".trunc.tmp"
+		var tmpFile = match fs.File.OpenWith(tmpPath, .{
+			read: true
+			write: true
+			create: true
+			truncate: true
+		}) {
+			.Ok(tf) => tf
+			.Err(e) => return .Err(StorageError.New(.Io, "create truncate temp file failed: " + e.ToString()))
+		}
+		let pageBuf = List[U8].WithCapacity(ps)
+		var p: I64 = 0
+		for p < pageCount {
+			match f.Seek(io.SeekFrom.Start(p * ps)) {
+				.Ok(_) => {}
+				.Err(e) => {
+					tmpFile.Close()
+					_ = fs.Remove(tmpPath)
+					return .Err(StorageError.New(.Io, "seek during truncate failed: " + e.ToString()))
+				}
+			}
+			match ReadExactFromFile(var f, pageBuf, ps) {
+				.Ok(_) => {}
+				.Err(e) => {
+					tmpFile.Close()
+					_ = fs.Remove(tmpPath)
+					return .Err(e)
+				}
+			}
+			match WriteAllToFile(var tmpFile, pageBuf.AsSlice()) {
+				.Ok(_) => {}
+				.Err(e) => {
+					tmpFile.Close()
+					_ = fs.Remove(tmpPath)
+					return .Err(e)
+				}
+			}
+			p += 1
+		}
+		match tmpFile.Sync() {
+			.Ok(_) => {}
+			.Err(e) => {
+				tmpFile.Close()
+				_ = fs.Remove(tmpPath)
+				return .Err(StorageError.New(.Io, "sync truncate temp file failed: " + e.ToString()))
+			}
+		}
+		tmpFile.Close()
+		f.Close()
+		match fs.Rename(tmpPath, (*self.state).path) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(StorageError.New(.Io, "rename during truncate failed: " + e.ToString()))
+		}
+		let reopened = try OpenOrCreatePageFile((*self.state).path)
+		(*self.state).file = reopened
+		(*self.state).pageCount = pageCount
+		.Ok(.())
+	}
+
+	pub fun Close(self) -> Unit ! StorageError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		if !(*self.state).closed {
+			var f = (*self.state).file
+			f.Close()
+			(*self.state).closed = true
+		}
+		.Ok(.())
+	}
+}
