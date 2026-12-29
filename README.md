@@ -1,5 +1,7 @@
 # storage-kit
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin, zero-dependency storage engine foundation for `Lin >= 0.22.0`. Designed as the shared L2 storage kernel for `lindb`, `lin-search`, `lin-mq`, `lin-s3`, `lin-tsdb`, and cross-platform offline caches (native, `x86_64-linux`, `wasm32-wasi`, and `js-none`).
 
 ## Core Components

@@ -1,5 +1,7 @@
 # storage-kit
 
+[English](README.md) | 简体中文
+
 面向 `Lin >= 0.22.0` 的纯 Lin、零外部依赖 L2 存储引擎底座库，为 `lindb`、`lin-search`、`lin-mq`、`lin-s3`、`lin-tsdb` 及跨端离线缓存（原生、`x86_64-linux`、`wasm32-wasi`、`js-none`）提供共享底层存储原语。
 
 ## 核心模块
