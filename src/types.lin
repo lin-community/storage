@@ -1,4 +1,4 @@
-//! Shared error types, page constants, and overflow-safe binary helpers for `storage-kit`.
+//! Shared error types, page constants, and overflow-safe binary helpers for `storage`.
 
 /// Standard 4 KiB database page size.
 pub const PAGE_SIZE_4K: I64 = 4096
@@ -24,7 +24,7 @@ pub const DEFAULT_MAX_SEGMENT_ENTRY_BYTES: I64 = 16_777_216
 /// Default sparse index stride (one index entry every 16 records).
 pub const DEFAULT_SEGMENT_INDEX_INTERVAL: I64 = 16
 
-/// Structured error categories returned across all `storage-kit` subsystems.
+/// Structured error categories returned across all `storage` subsystems.
 pub enum StorageErrorKind {
 	InvalidInput
 	OutOfRange
@@ -65,7 +65,7 @@ def StorageError {
 
 def StorageError: ToString {
 	pub fun ToString(self) -> String {
-		"storage-kit: " + self.kind.ToString() + ": " + self.message
+		"storage: " + self.kind.ToString() + ": " + self.message
 	}
 }
 

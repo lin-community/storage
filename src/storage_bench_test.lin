@@ -1,4 +1,4 @@
-//! Formal `@Bench` benchmarks for `storage-kit` core hot paths:
+//! Formal `@Bench` benchmarks for `storage` core hot paths:
 //! `BenchCrc32c64KB`, `BenchPageCacheHit4KB`, `BenchWalAppendBatch4KB`,
 //! `BenchSegmentLookup`, and `BenchByteArenaAlloc1k`.
 

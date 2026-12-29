@@ -1,4 +1,4 @@
-//! Comprehensive cross-platform unit, adversarial, and concurrency tests for `storage-kit`.
+//! Comprehensive cross-platform unit, adversarial, and concurrency tests for `storage`.
 
 @file:When(BuildTarget.IS_TEST)
 

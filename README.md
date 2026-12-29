@@ -1,4 +1,4 @@
-# storage-kit
+# storage
 
 English | [简体中文](README.zh-CN.md)
 
@@ -29,12 +29,12 @@ Pure-Lin, zero-dependency storage engine foundation for `Lin >= 0.22.0`. Designe
 ## Quick Example
 
 ```lin
-import storage_kit
+import storage
 
-let mem = try storage_kit.MemPageIo.New(storage_kit.PAGE_SIZE_4K)
-let pool = try storage_kit.PageCache.New(mem, 64)
+let mem = try storage.MemPageIo.New(storage.PAGE_SIZE_4K)
+let pool = try storage.PageCache.New(mem, 64)
 let h = try pool.NewPage()
-try pool.WriteFrameAt(h.frameId, 0, "hello-storage-kit".Bytes())
+try pool.WriteFrameAt(h.frameId, 0, "hello-storage".Bytes())
 try pool.Unpin(h.pageId, true)
 try pool.FlushAll()
 ```
