@@ -950,3 +950,293 @@ pub fun TestWalExhaustiveTornWriteAndBitFlipEverySection(t: ^testing.Test) {
 	}
 	t.Equal(lsn7 as I64, 7)
 }
+
+@Test
+pub fun TestCrc32cHardwareMatchesSoftwareAndPageSeal(t: ^testing.Test) {
+	// Official RFC 3720 descending 31..0 vector (0x113FDB5C) plus exact HW vs SW parity.
+	let desc32 = List[U8].WithCapacity(32)
+	var i: I64 = 0
+	for i < 32 {
+		desc32.Push((31 - i) as U8)
+		i += 1
+	}
+	t.Equal(Crc32c(desc32.AsSlice()) as I64, 0x113FDB5C)
+	t.Equal(Crc32cUpdateSoftware(0u32, desc32.AsSlice()) as I64, 0x113FDB5C)
+
+	let lens: List[I64] = [
+		0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 257, 4096, 65536,
+	]
+	var li: I64 = 0
+	for li < lens.Len() {
+		let n = lens[li]
+		let buf = MakePattern(n, li + 11)
+		let sl = buf.AsSlice()
+		let hw = Crc32c(sl)
+		let sw = Crc32cUpdateSoftware(0u32, sl)
+		t.Equal(hw as I64, sw as I64, "HW vs SW CRC32C mismatch for len=" + n.ToString())
+		if n > 3 {
+			// Unaligned subslice starting at offset 1 and offset 3.
+			let sub1 = sl[1..n]
+			t.Equal(Crc32c(sub1) as I64, Crc32cUpdateSoftware(0u32, sub1) as I64)
+			let sub3 = sl[3..n]
+			t.Equal(Crc32c(sub3) as I64, Crc32cUpdateSoftware(0u32, sub3) as I64)
+			let incHw = Crc32cUpdate(Crc32cUpdate(0u32, sl[0..3]), sub3)
+			let incSw = Crc32cUpdateSoftware(Crc32cUpdateSoftware(0u32, sl[0..3]), sub3)
+			t.Equal(incHw as I64, hw as I64)
+			t.Equal(incSw as I64, sw as I64)
+		}
+		li += 1
+	}
+
+	// SealPageChecksum / VerifyPageChecksum round-trip + 1-bit flip detection + bounds check.
+	let page = MakePattern(PAGE_SIZE_4K, 42)
+	let psl = page.AsSlice()
+	WriteU32LE(psl, 0, 0x4C444250u32)
+	let sealed = match SealPageChecksum(psl, 4, 8) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(ReadU32LE(psl, 4) as I64, sealed as I64)
+	match VerifyPageChecksum(psl, 4, 8) {
+		.Ok(ok) => t.Assert(ok, "sealed page must verify")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	// Flip 1 bit in payload -> must fail verification.
+	psl[2048] = psl[2048] ^ 0x01u8
+	match VerifyPageChecksum(psl, 4, 8) {
+		.Ok(ok) => t.Assert(!ok, "bit-flipped page must fail verification")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	// Out-of-bounds offset check.
+	match SealPageChecksum(psl, PAGE_SIZE_4K - 2, 8) {
+		.Ok(_) => t.Fail("expected OutOfRange for truncated crcOffset")
+		.Err(e) => t.Assert(e.kind == .OutOfRange)
+	}
+}
+
+@Test
+pub fun TestPageCacheZeroCopyAndDeferredSeal(t: ^testing.Test) {
+	let mem = match MemPageIo.New(PAGE_SIZE_4K) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let pool = match PageCache.New(mem, 2) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	let sealCalls = box 0
+	pool.SetBeforeFlush { pid, page =>
+		*sealCalls = *sealCalls + 1
+		WriteU32LE(page, 0, 0x4C444250u32)
+		WriteU64LE(page, 8, pid as U64)
+		_ = SealPageChecksum(page, 4, 8)
+	}
+
+	// 1. Allocate page 0 in-place via WithNewFrameMut (zero 4 KiB copy, 0 seals yet).
+	let pid0 = match pool.WithNewFrameMut((pid, frame) => {
+		WriteU64LE(frame, 16, 100u64)
+		pid
+	}) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(pid0, 0)
+	t.Equal(*sealCalls, 0)
+
+	// 2. Perform 50 hot in-place mutations on page 0 -> still 0 CRC seals!
+	var step: I64 = 1
+	for step <= 50 {
+		let v = step as U64
+		match pool.WithPinnedFrameMut(0, { (frame) => WriteU64LE(frame, 16, v) }) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		step += 1
+	}
+	t.Equal(*sealCalls, 0)
+
+	// 3. Zero-copy read via WithPinnedFrame & WithPinnedFrameChecked sees latest value and hit=false miss.
+	let gotVal = match pool.WithPinnedFrame(0, { (frame) => ReadU64LE(frame, 16) }) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(gotVal as I64, 50)
+
+	let wasMissHit = match pool.WithPinnedFrameChecked(0, (frame, wasMiss) => {
+		t.Equal(ReadU64LE(frame, 16) as I64, 50)
+		wasMiss
+	}) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(!wasMissHit, "resident page must report wasMiss == false")
+
+	// 4. FlushAll seals page 0 EXACTLY ONCE and persists valid CRC32C to MemPageIo.
+	match pool.FlushAll() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(*sealCalls, 1)
+	let rawOnDisk = List[U8].WithCapacity(PAGE_SIZE_4K)
+	match mem.ReadPageInto(0, rawOnDisk) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(ReadU64LE(rawOnDisk.AsSlice(), 16) as I64, 50)
+	match VerifyPageChecksum(rawOnDisk.AsSlice(), 4, 8) {
+		.Ok(ok) => t.Assert(ok, "deferred-sealed flushed page must pass CRC32C verification")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// 5. BorrowFrame + MarkFrameDirty + eviction seals automatically on Clock eviction.
+	let h1 = match pool.NewPage() {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match pool.BorrowFrame(h1.frameId) {
+		.Ok(sl) => {
+			WriteU64LE(sl, 16, 777u64)
+		}
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match pool.MarkFrameDirty(h1.frameId) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	_ = pool.Unpin(h1.pageId, false)
+
+	// Allocate page 2 in a 2-frame pool -> forces Clock eviction of either page 0 (clean) or page 1 (dirty -> seals!).
+	_ = match pool.WithNewFrameMut((pid, frame) => {
+		WriteU64LE(frame, 16, 999u64)
+		pid
+	}) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(pool.EvictionCount() >= 1, "EvictionCount must reflect eviction")
+
+	// SealDirtyFrames seals any remaining dirty unsealed frames in-place without writing to disk.
+	let sealedInPlace = pool.SealDirtyFrames()
+	t.Assert(sealedInPlace >= 1, "SealDirtyFrames must seal dirty unsealed page 2")
+	let callsAfterSeal = *sealCalls
+	// Flushing now must NOT invoke beforeFlush a second time for already-sealed frames.
+	_ = pool.FlushAll()
+	t.Equal(*sealCalls, callsAfterSeal)
+
+	// Verify page 1 and page 2 on MemPageIo both have valid CRC32C and exact values.
+	_ = mem.ReadPageInto(1, rawOnDisk)
+	t.Equal(ReadU64LE(rawOnDisk.AsSlice(), 16) as I64, 777)
+	match VerifyPageChecksum(rawOnDisk.AsSlice(), 4, 8) {
+		.Ok(ok) => t.Assert(ok, "page 1 must pass CRC32C verification")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	_ = mem.ReadPageInto(2, rawOnDisk)
+	t.Equal(ReadU64LE(rawOnDisk.AsSlice(), 16) as I64, 999)
+	match VerifyPageChecksum(rawOnDisk.AsSlice(), 4, 8) {
+		.Ok(ok) => t.Assert(ok, "page 2 must pass CRC32C verification")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Evicting all and reloading page 0 must report wasMiss == true.
+	_ = pool.Evict()
+	_ = pool.Evict()
+	let missBefore = pool.MissCount()
+	let wasMissReload = match pool.WithPinnedFrameChecked(0, (frame, wasMiss) => {
+		t.Equal(ReadU64LE(frame, 16) as I64, 50)
+		wasMiss
+	}) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(wasMissReload, "reloaded page after eviction must report wasMiss == true")
+	t.Equal(pool.MissCount(), missBefore + 1)
+
+	// PinFrame / PinNewFrame / UnpinFrame zero-copy lifecycle + BorrowFrame rejection when unpinned.
+	let pf0 = match pool.PinFrame(0) {
+		.Ok(pf) => pf
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(!pf0.wasMiss, "resident page 0 PinFrame must report wasMiss == false")
+	t.Equal(ReadU64LE(pf0.data, 16) as I64, 50)
+	let fid0 = pf0.frameId
+	match pool.UnpinFrame(fid0, false) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// BorrowFrame / MarkFrameDirty on unpinned resident frame must reject with InvalidInput.
+	match pool.BorrowFrame(fid0) {
+		.Ok(_) => t.Fail("expected InvalidInput borrowing unpinned frame")
+		.Err(e) => t.Assert(e.kind == .InvalidInput, "expected InvalidInput borrowing unpinned frame")
+	}
+	match pool.MarkFrameDirty(fid0) {
+		.Ok(_) => t.Fail("expected InvalidInput marking unpinned frame dirty")
+		.Err(e) => t.Assert(e.kind == .InvalidInput, "expected InvalidInput marking unpinned frame dirty")
+	}
+
+	// PinNewFrame allocates page 3 zero-copy and defers sealing until FlushPage.
+	let callsBeforeP3 = *sealCalls
+	let pf3 = match pool.PinNewFrame() {
+		.Ok(pf) => pf
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(pf3.pageId, 3)
+	WriteU64LE(pf3.data, 16, 12345u64)
+	_ = pool.UnpinFrame(pf3.frameId, true)
+	t.Equal(*sealCalls, callsBeforeP3)
+	_ = pool.FlushPage(3)
+	t.Equal(*sealCalls, callsBeforeP3 + 1)
+	_ = mem.ReadPageInto(3, rawOnDisk)
+	t.Equal(ReadU64LE(rawOnDisk.AsSlice(), 16) as I64, 12345)
+	match VerifyPageChecksum(rawOnDisk.AsSlice(), 4, 8) {
+		.Ok(ok) => t.Assert(ok, "PinNewFrame flushed page 3 must pass CRC32C verification")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	pool.ClearBeforeFlush()
+}

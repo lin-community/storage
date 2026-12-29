@@ -122,6 +122,22 @@ pub fun AppendU64LE(dst: List[U8], v: U64) {
 	AppendU32LE(dst, ((v >> 32u64) & 0xFFFFFFFFu64) as U32)
 }
 
+/// Writes a little-endian `U32` into `dst` at `off`. Caller must ensure `off >= 0 && dst.Len() - off >= 4`.
+@NoGC
+pub fun WriteU32LE(dst: Slice[U8], off: I64, v: U32) {
+	dst[off] = (v & 0xFFu32) as U8
+	dst[off + 1] = ((v >> 8u32) & 0xFFu32) as U8
+	dst[off + 2] = ((v >> 16u32) & 0xFFu32) as U8
+	dst[off + 3] = ((v >> 24u32) & 0xFFu32) as U8
+}
+
+/// Writes a little-endian `U64` into `dst` at `off`. Caller must ensure `off >= 0 && dst.Len() - off >= 8`.
+@NoGC
+pub fun WriteU64LE(dst: Slice[U8], off: I64, v: U64) {
+	WriteU32LE(dst, off, (v & 0xFFFFFFFFu64) as U32)
+	WriteU32LE(dst, off + 4, ((v >> 32u64) & 0xFFFFFFFFu64) as U32)
+}
+
 /// Lexicographically compares two byte slices (`< 0`, `0`, `> 0`).
 @NoGC
 pub fun CompareBytes(a: Slice[U8], b: Slice[U8]) -> I64 {

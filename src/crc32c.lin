@@ -1,9 +1,12 @@
-//! Castagnoli CRC32C (RFC 3720 / iSCSI, polynomial 0x82F63B78) with Slicing-by-8
-//! `.rodata` table (`2048 x U32 = 8 KiB`) for `GB/s`-class, zero-allocation integrity checks.
+//! Castagnoli CRC32C (RFC 3720 / iSCSI, polynomial 0x82F63B78) using hardware
+//! `core.cpu.Crc32cSlice` (`SSE4.2` on x86_64, `CRC32` on AArch64) with a pure-Lin
+//! Slicing-by-8 `.rodata` fallback (`2048 x U32 = 8 KiB`) on targets without hardware
+//! CRC32 instructions (`wasm32-wasi`, `js`, etc.).
 //!
 //! NOTE: CRC32C is a non-cryptographic error-detecting checksum strictly for public
 //! storage framing (WAL, segments, pages). Never use lookup tables on secret data.
 
+import core.cpu
 import core.mem
 
 const CRC32C_S8: Slice[U32] = [
@@ -351,11 +354,9 @@ const CRC32C_S8: Slice[U32] = [
 	0x56294D82u32, 0x1F1530A5u32,
 ]
 
-/// Updates an incremental Castagnoli CRC32C checksum with `data` (`@NoGC`, 0 allocs).
-///
-/// Pass `0u32` as the initial `crc` for a fresh computation.
+/// Pure-Lin Slicing-by-8 software Castagnoli CRC32C fallback (`@NoGC`, 0 allocs).
 @NoGC
-pub fun Crc32cUpdate(crc: U32, data: Slice[U8]) -> U32 {
+fun Crc32cUpdateSoftware(crc: U32, data: Slice[U8]) -> U32 {
 	let n = data.Len()
 	if n <= 0 {
 		return crc
@@ -403,10 +404,53 @@ pub fun Crc32cUpdate(crc: U32, data: Slice[U8]) -> U32 {
 	c ^ 0xFFFFFFFFu32
 }
 
+/// Updates an incremental Castagnoli CRC32C checksum with `data` (`@NoGC`, 0 allocs).
+///
+/// Uses hardware-accelerated `core.cpu.Crc32cSlice` (`SSE4.2` / ARM64 `CRC32`) when available
+/// and falls back to the pure-Lin Slicing-by-8 kernel on targets without hardware CRC32.
+/// Pass `0u32` as the initial `crc` for a fresh computation.
+@NoGC
+pub fun Crc32cUpdate(crc: U32, data: Slice[U8]) -> U32 {
+	if data.Len() <= 0 {
+		return crc
+	}
+	if (BuildTarget.ARCH == .X86_64 && cpu.Has(.Sse42)) || (BuildTarget.ARCH == .AArch64 && cpu.Has(.Crc32)) {
+		return cpu.Crc32cSlice(crc, data)
+	}
+	Crc32cUpdateSoftware(crc, data)
+}
+
 /// Computes the Castagnoli CRC32C checksum of `data` (`@NoGC`, 0 allocs).
 @NoGC
 pub fun Crc32c(data: Slice[U8]) -> U32 {
 	Crc32cUpdate(0u32, data)
+}
+
+/// Computes the hardware-accelerated Castagnoli CRC32C over `page[dataStart..page.Len()]`
+/// and writes it little-endian into `page[crcOffset..crcOffset + 4]`.
+///
+/// Ideal as a `PageCache.SetBeforeFlush` deferred sealing callback so hot in-memory page
+/// updates avoid re-hashing the full page until flush or eviction.
+pub fun SealPageChecksum(page: Slice[U8], crcOffset: I64, dataStart: I64) -> U32 ! StorageError {
+	let n = page.Len()
+	if crcOffset < 0 || n - crcOffset < 4 || dataStart < 0 || dataStart > n {
+		return .Err(StorageError.New(.OutOfRange, "SealPageChecksum offsets out of page bounds"))
+	}
+	let crc = Crc32c(page[dataStart..n])
+	WriteU32LE(page, crcOffset, crc)
+	.Ok(crc)
+}
+
+/// Verifies that the little-endian `U32` stored at `page[crcOffset..crcOffset + 4]` matches
+/// the Castagnoli CRC32C of `page[dataStart..page.Len()]`.
+pub fun VerifyPageChecksum(page: Slice[U8], crcOffset: I64, dataStart: I64) -> Bool ! StorageError {
+	let n = page.Len()
+	if crcOffset < 0 || n - crcOffset < 4 || dataStart < 0 || dataStart > n {
+		return .Err(StorageError.New(.OutOfRange, "VerifyPageChecksum offsets out of page bounds"))
+	}
+	let stored = ReadU32LE(page, crcOffset)
+	let actual = Crc32c(page[dataStart..n])
+	.Ok(stored == actual)
 }
 
 /// Masks a CRC32C value (RocksDB/LevelDB convention) to avoid self-cancelling checksums

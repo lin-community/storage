@@ -71,6 +71,58 @@ pub fun BenchPageCacheHit4KB(b: ^testing.Bench) {
 }
 
 @Bench
+pub fun BenchPageCacheZeroCopyRead4KB(b: ^testing.Bench) {
+	let mem = match MemPageIo.New(PAGE_SIZE_4K) {
+		.Ok(m) => m
+		.Err(_) => return
+	}
+	let page = List[U8].WithCapacity(PAGE_SIZE_4K)
+	var i: I64 = 0
+	for i < PAGE_SIZE_4K {
+		page.Push((i & 0xFF) as U8)
+		i += 1
+	}
+	_ = mem.WritePage(3, page.AsSlice())
+	let pool = match PageCache.New(mem, 16) {
+		.Ok(c) => c
+		.Err(_) => return
+	}
+	_ = pool.WithPinnedFrame[U64](3, sl => ReadU64LE(sl, 16))
+	b.SetBytes(PAGE_SIZE_4K)
+	b.Iter { =>
+		let v = match pool.WithPinnedFrame[U64](3, sl => ReadU64LE(sl, 16)) {
+			.Ok(x) => x as I64
+			.Err(_) => 0
+		}
+		b.Keep(v)
+	}
+}
+
+@Bench
+pub fun BenchPageCacheZeroCopyWriteDeferredSeal4KB(b: ^testing.Bench) {
+	let mem = match MemPageIo.New(PAGE_SIZE_4K) {
+		.Ok(m) => m
+		.Err(_) => return
+	}
+	let pool = match PageCache.New(mem, 16) {
+		.Ok(c) => c
+		.Err(_) => return
+	}
+	pool.SetBeforeFlush { _, page =>
+		_ = SealPageChecksum(page, 4, 8)
+	}
+	_ = pool.WithNewFrameMut[Unit] { _, frame => WriteU32LE(frame, 0, 0x4C444250u32) }
+	let seq = box 1u64
+	b.SetBytes(PAGE_SIZE_4K)
+	b.Iter { =>
+		*seq = *seq + 1u64
+		let cur = *seq
+		_ = pool.WithPinnedFrameMut[Unit](0) { frame => WriteU64LE(frame, 16, cur) }
+		b.Keep(cur as I64)
+	}
+}
+
+@Bench
 pub fun BenchWalAppendBatch4KB(b: ^testing.Bench) {
 	// 8 × 512B = 4096B payload batch encoded with CRC32C framing.
 	let batch = List[List[U8]].WithCapacity(8)
