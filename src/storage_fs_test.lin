@@ -181,3 +181,432 @@ pub fun TestWalWriterCrashTornTailRecoveryAndResume(t: ^testing.Test) {
 	t.Equal(String.FromBytes(rec.records[0].payload.AsSlice()), "tx-1-commit")
 	t.Equal(String.FromBytes(rec.records[3].payload.AsSlice()), "tx-4-post-recovery")
 }
+
+@Test
+pub fun TestWalFileTornWriteAndCorruptionMatrix(t: ^testing.Test) {
+	let dir = t.TempDir()
+
+	// Build a clean 4-record baseline WAL file + a 5th frame for fault injection.
+	let basePath = dir + "/base.wal"
+	let w = match WalWriter.Open(basePath, DEFAULT_MAX_WAL_RECORD_BYTES) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let msgs: List[String] = [
+		"rec-one", "rec-two-longer-payload", "rec-three-1234567890", "rec-four-end",
+	]
+	var i: I64 = 0
+	for i < msgs.Len() {
+		let lsn = match w.Append(msgs[i].Bytes()) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Equal(lsn as I64, i + 1)
+		i += 1
+	}
+	_ = w.Sync()
+	let goodLen = w.BytesWritten()
+	_ = w.Close()
+
+	let baseRaw = match fs.ReadBytes(basePath) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(baseRaw.Len(), goodLen)
+
+	let frame5 = List[U8].WithCapacity(128)
+	_ = EncodeWalFrameInto(
+		frame5,
+		5u64,
+		"fifth-record-for-fault-injection-0123456789".Bytes(),
+		DEFAULT_MAX_WAL_RECORD_BYTES,
+	)
+
+	// 1. Torn-write truncation at multiple byte offsets:
+	//    magic (2), LSN (7), payloadLen (14), CRC32C (18), header-only (20), payload-start (21),
+	//    payload-mid (36), payload-almost-complete (frame5.Len() - 1).
+	let tornCuts: List[I64] = [1, 2, 7, 14, 18, 19, 20, 21, 36, frame5.Len() - 1]
+	i = 0
+	for i < tornCuts.Len() {
+		let cut = tornCuts[i]
+		let p = dir + "/torn_" + cut.ToString() + ".wal"
+		let crashed = List[U8].WithCapacity(goodLen + cut)
+		crashed.AppendSlice(baseRaw.AsSlice())
+		crashed.AppendSlice(frame5.AsSlice()[0..cut])
+		match fs.WriteBytes(p, crashed.AsSlice()) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		let rec = match RecoverWalFile(p, DEFAULT_MAX_WAL_RECORD_BYTES) {
+			.Ok(r) => r
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Equal(rec.records.Len(), 4, "file torn cut=" + cut.ToString())
+		t.Equal(rec.lastLsn as I64, 4)
+		t.Equal(rec.validBytes, goodLen)
+		t.Assert(rec.truncatedTail, "expected truncatedTail for cut=" + cut.ToString())
+		t.Equal(rec.corruptOffset, -1)
+
+		// Reopen WalWriter -> auto-truncates torn tail and allows clean resumption at LSN 5.
+		let rw = match WalWriter.Open(p, DEFAULT_MAX_WAL_RECORD_BYTES) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Equal(rw.NextLsn() as I64, 5)
+		t.Equal(rw.BytesWritten(), goodLen)
+		let lsn5 = match rw.Append("resumed-after-torn".Bytes()) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Equal(lsn5 as I64, 5)
+		_ = rw.Sync()
+		_ = rw.Close()
+
+		let recAfter = match RecoverWalFile(p, DEFAULT_MAX_WAL_RECORD_BYTES) {
+			.Ok(r) => r
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Equal(recAfter.records.Len(), 5)
+		t.Assert(!recAfter.truncatedTail, "clean after resume")
+		t.Equal(recAfter.corruptOffset, -1)
+		t.Equal(String.FromBytes(recAfter.records[4].payload.AsSlice()), "resumed-after-torn")
+		i += 1
+	}
+
+	// 2. 1-bit corruption in every section of frame 5 on disk:
+	//    magic (1), LSN (6), payloadLen (13), CRC32C (17), payload-start (20), payload-end (last).
+	let flipOffsets: List[I64] = [1, 6, 13, 17, WAL_HEADER_LEN, frame5.Len() - 1]
+	i = 0
+	for i < flipOffsets.Len() {
+		let rel = flipOffsets[i]
+		let p = dir + "/corrupt_" + rel.ToString() + ".wal"
+		let bad = List[U8].WithCapacity(goodLen + frame5.Len())
+		bad.AppendSlice(baseRaw.AsSlice())
+		bad.AppendSlice(frame5.AsSlice())
+		bad[goodLen + rel] = bad[goodLen + rel] ^ 0x04u8
+		match fs.WriteBytes(p, bad.AsSlice()) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		let rec = match RecoverWalFile(p, DEFAULT_MAX_WAL_RECORD_BYTES) {
+			.Ok(r) => r
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Equal(rec.records.Len(), 4, "file bit-flip rel=" + rel.ToString())
+		t.Equal(rec.lastLsn as I64, 4)
+		t.Equal(rec.validBytes, goodLen)
+		t.Assert(rec.corruptOffset == goodLen || rec.truncatedTail, "must stop cleanly at corrupt frame 5")
+		var k: I64 = 0
+		for k < 4 {
+			t.Equal(String.FromBytes(rec.records[k].payload.AsSlice()), msgs[k])
+			k += 1
+		}
+		i += 1
+	}
+}
+
+@Test
+pub fun TestWalWriterCompactionAndCheckpointTruncation(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let walPath = dir + "/checkpoint.wal"
+
+	let w = match WalWriter.Open(walPath, DEFAULT_MAX_WAL_RECORD_BYTES) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var i: I64 = 1
+	for i <= 10 {
+		let msg = "entry-" + i.ToString() + "-payload-data"
+		let lsn = match w.Append(msg.Bytes()) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Equal(lsn as I64, i)
+		i += 1
+	}
+	_ = w.Sync()
+	let sizeBefore = w.BytesWritten()
+	t.Assert(sizeBefore > 0, "WAL should have non-zero bytes before compaction")
+
+	// 1. Partial checkpoint compaction up to LSN 6: retains LSN 7..10 intact and shrinks file!
+	let dropped = match w.CompactUpTo(6u64) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(dropped, 6)
+	let sizeAfterPartial = w.BytesWritten()
+	t.Assert(sizeAfterPartial > 0 && sizeAfterPartial < sizeBefore, "partial compaction must shrink WAL")
+	t.Equal(w.NextLsn() as I64, 11)
+
+	// Append LSN 11 and 12 after partial compaction.
+	let lsn11 = match w.Append("entry-11-post-compact".Bytes()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let lsn12 = match w.Append("entry-12-post-compact".Bytes()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(lsn11 as I64, 11)
+	t.Equal(lsn12 as I64, 12)
+	_ = w.Sync()
+	_ = w.Close()
+
+	// Verify restart recovery reads exact records 7..12 with original LSNs.
+	let rec1 = match RecoverWalFile(walPath, DEFAULT_MAX_WAL_RECORD_BYTES) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(rec1.records.Len(), 6)
+	t.Equal(rec1.records[0].lsn as I64, 7)
+	t.Equal(rec1.records[5].lsn as I64, 12)
+	t.Equal(rec1.lastLsn as I64, 12)
+	t.Assert(!rec1.truncatedTail, "compacted WAL must be clean")
+	t.Equal(rec1.corruptOffset, -1)
+	t.Equal(String.FromBytes(rec1.records[0].payload.AsSlice()), "entry-7-payload-data")
+	t.Equal(String.FromBytes(rec1.records[5].payload.AsSlice()), "entry-12-post-compact")
+
+	// 2. Reopen and run full checkpoint truncation (checkpointLsn = 12 -> 0 bytes on disk).
+	let w2 = match WalWriter.Open(walPath, DEFAULT_MAX_WAL_RECORD_BYTES) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(w2.NextLsn() as I64, 13)
+	let droppedAll = match w2.CompactUpTo(12u64) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(droppedAll, 6)
+	t.Equal(w2.BytesWritten(), 0)
+	t.Equal(w2.NextLsn() as I64, 13)
+
+	let meta = match fs.Stat(walPath) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(meta.size, 0)
+
+	// Continued monotonic append at LSN 13 after full checkpoint truncation.
+	let lsn13 = match w2.Append("entry-13-new-epoch".Bytes()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(lsn13 as I64, 13)
+	_ = w2.Sync()
+	_ = w2.Close()
+
+	let rec2 = match RecoverWalFile(walPath, DEFAULT_MAX_WAL_RECORD_BYTES) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(rec2.records.Len(), 1)
+	t.Equal(rec2.records[0].lsn as I64, 13)
+	t.Equal(String.FromBytes(rec2.records[0].payload.AsSlice()), "entry-13-new-epoch")
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+pub fun TestWalWriterConcurrentReaderWriterRace(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let walPath = dir + "/concurrent.wal"
+
+	let writer = match WalWriter.Open(walPath, DEFAULT_MAX_WAL_RECORD_BYTES) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let doneCh: Channel[Bool] = Channel[Bool].New(8)
+
+	// 4 concurrent writers appending single records and small batches (4 * 25 = 100 records).
+	var wi: I64 = 0
+	for wi < 4 {
+		let wid = wi
+		let wref = writer
+		_ = spawn {
+			var ok = true
+			var prevLsn: U64 = 0u64
+			var k: I64 = 0
+			for k < 20 {
+				let msg = "w" + wid.ToString() + "-single-" + k.ToString()
+				match wref.Append(msg.Bytes()) {
+					.Ok(lsn) => {
+						if lsn <= prevLsn {
+							ok = false
+							break
+						}
+						prevLsn = lsn
+					}
+					.Err(_) => {
+						ok = false
+						break
+					}
+				}
+				k += 1
+			}
+			// Plus one 5-record group-commit batch per writer.
+			if ok {
+				let batch: List[List[U8]] = []
+				var b: I64 = 0
+				for b < 5 {
+					batch.Push(BytesOf("w" + wid.ToString() + "-batch-" + b.ToString()))
+					b += 1
+				}
+				match wref.AppendBatch(batch, true) {
+					.Ok(lastLsn) => {
+						if lastLsn <= prevLsn {
+							ok = false
+						}
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+			}
+			_ = doneCh <- ok
+		}
+		wi += 1
+	}
+
+	// 4 concurrent readers polling WalWriter stats & recovering WAL snapshots from disk.
+	var ri: I64 = 0
+	for ri < 4 {
+		let wref = writer
+		let pathCopy = walPath
+		_ = spawn {
+			var ok = true
+			var k: I64 = 0
+			for k < 20 {
+				let nextLsn = wref.NextLsn()
+				let written = wref.BytesWritten()
+				if nextLsn == 0u64 || written < 0 {
+					ok = false
+					break
+				}
+				match RecoverWalFile(pathCopy, DEFAULT_MAX_WAL_RECORD_BYTES) {
+					.Ok(rec) => {
+						// Under concurrent writes, tail may be torn (truncatedTail == true),
+						// but there must NEVER be a CRC/magic/LSN corruption in committed prefix!
+						if rec.corruptOffset >= 0 {
+							ok = false
+							break
+						}
+						var prev: U64 = 0u64
+						var j: I64 = 0
+						for j < rec.records.Len() {
+							if rec.records[j].lsn <= prev {
+								ok = false
+								break
+							}
+							prev = rec.records[j].lsn
+							j += 1
+						}
+						if !ok {
+							break
+						}
+					}
+					.Err(_) => {
+						ok = false
+						break
+					}
+				}
+				k += 1
+			}
+			_ = doneCh <- ok
+		}
+		ri += 1
+	}
+
+	var joined: I64 = 0
+	for joined < 8 {
+		match <-doneCh {
+			.Some(ok) => t.Assert(ok, "concurrent WAL worker failed")
+			.None => t.Fail("done channel closed unexpectedly")
+		}
+		joined += 1
+	}
+
+	match writer.Sync() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	t.Equal(writer.NextLsn() as I64, 101)
+	_ = writer.Close()
+
+	// Final recovery verifies all 100 records landed intact with strictly increasing LSN 1..100.
+	let finalRec = match RecoverWalFile(walPath, DEFAULT_MAX_WAL_RECORD_BYTES) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(finalRec.records.Len(), 100)
+	t.Equal(finalRec.lastLsn as I64, 100)
+	t.Assert(!finalRec.truncatedTail, "final WAL must have no torn tail")
+	t.Equal(finalRec.corruptOffset, -1)
+}

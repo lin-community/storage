@@ -298,7 +298,11 @@ def FilePageIo: PageIo {
 		f.Close()
 		match fs.Rename(tmpPath, (*self.state).path) {
 			.Ok(_) => {}
-			.Err(e) => return .Err(StorageError.New(.Io, "rename during truncate failed: " + e.ToString()))
+			.Err(e) => {
+				(*self.state).closed = true
+				_ = fs.Remove(tmpPath)
+				return .Err(StorageError.New(.Io, "rename during truncate failed: " + e.ToString()))
+			}
 		}
 		let reopened = try OpenOrCreatePageFile((*self.state).path)
 		(*self.state).file = reopened

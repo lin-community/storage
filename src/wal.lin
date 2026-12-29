@@ -256,6 +256,33 @@ def WalMemoryLog {
 		RecoverWalBytes(self.buf.AsSlice(), self.maxRecordBytes)
 	}
 
+	/// Compacts the in-memory WAL by discarding all records with `lsn <= checkpointLsn` while
+	/// preserving all subsequent records (`lsn > checkpointLsn`) with their original LSNs and
+	/// keeping `nextLsn` strictly monotonic. Returns the number of discarded records.
+	pub fun CompactUpTo(var self, checkpointLsn: U64) -> I64 ! StorageError {
+		let rec = try RecoverWalBytes(self.buf.AsSlice(), self.maxRecordBytes)
+		let rebuilt = List[U8].WithCapacity(self.buf.Len())
+		var dropped: I64 = 0
+		var i: I64 = 0
+		for i < rec.records.Len() {
+			let r = rec.records[i]
+			if r.lsn <= checkpointLsn {
+				dropped += 1
+			} else {
+				try EncodeWalFrameInto(rebuilt, r.lsn, r.payload.AsSlice(), self.maxRecordBytes)
+			}
+			i += 1
+		}
+		self.buf.Clear()
+		if rebuilt.Len() > 0 {
+			self.buf.AppendSlice(rebuilt.AsSlice())
+		}
+		if checkpointLsn >= self.nextLsn {
+			self.nextLsn = checkpointLsn + 1u64
+		}
+		.Ok(dropped)
+	}
+
 	/// Clears the encoded log buffer while retaining allocated capacity (for benchmark/epoch reuse).
 	pub fun Reset(var self) {
 		self.buf.Clear()

@@ -248,6 +248,9 @@ def[P] PageCache[P] where P: PageIo {
 		(*st).dirty[victim] = false
 		(*st).refBits[victim] = true
 		(*st).pageTable.Set(pageId, victim)
+		if pageId + 1 > (*st).nextPageId {
+			(*st).nextPageId = pageId + 1
+		}
 		EnsureListLen(dst, ps)
 		CopySliceIntoList(dst, 0, (*st).poolData.AsSlice(), victim * ps, ps)
 		.Ok(.())

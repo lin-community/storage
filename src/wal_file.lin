@@ -217,6 +217,102 @@ def WalWriter {
 		(*self.state).bytesWritten
 	}
 
+	/// Atomically compacts the WAL file by discarding all committed records with
+	/// `lsn <= checkpointLsn`, preserving records with `lsn > checkpointLsn` at their original
+	/// LSNs, syncing a sibling temp file, replacing the WAL file, and reopening for continued
+	/// monotonic appends. Returns the number of discarded records.
+	pub fun CompactUpTo(self, checkpointLsn: U64) -> I64 ! StorageError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		if (*st).closed {
+			return .Err(StorageError.New(.Closed, "WalWriter is closed"))
+		}
+		var f = (*st).file
+		match f.Sync() {
+			.Ok(_) => {}
+			.Err(e) => return .Err(StorageError.New(.Io, "WAL sync before compact failed: " + e.ToString()))
+		}
+		let raw = match fs.ReadBytes((*st).path) {
+			.Ok(b) => b
+			.Err(e) => return .Err(StorageError.New(.Io, "read WAL for compact failed: " + e.ToString()))
+		}
+		let rec = try RecoverWalBytes(raw.AsSlice(), (*st).maxRecordBytes)
+		(*st).batchScratch.Clear()
+		var dropped: I64 = 0
+		var i: I64 = 0
+		for i < rec.records.Len() {
+			let r = rec.records[i]
+			if r.lsn <= checkpointLsn {
+				dropped += 1
+			} else {
+				try EncodeWalFrameInto((*st).batchScratch, r.lsn, r.payload.AsSlice(), (*st).maxRecordBytes)
+			}
+			i += 1
+		}
+		let newBytes = (*st).batchScratch.Len()
+		let tmpPath = (*st).path + ".compact.tmp"
+		var tmp = match fs.File.OpenWith(tmpPath, .{
+			read: true
+			write: true
+			create: true
+			truncate: true
+		}) {
+			.Ok(tf) => tf
+			.Err(e) => return .Err(StorageError.New(.Io, "create WAL compact temp failed: " + e.ToString()))
+		}
+		if newBytes > 0 {
+			match WriteAllToFile(var tmp, (*st).batchScratch.AsSlice()) {
+				.Ok(_) => {}
+				.Err(e) => {
+					tmp.Close()
+					_ = fs.Remove(tmpPath)
+					return .Err(e)
+				}
+			}
+		}
+		match tmp.Sync() {
+			.Ok(_) => {}
+			.Err(e) => {
+				tmp.Close()
+				_ = fs.Remove(tmpPath)
+				return .Err(StorageError.New(.Io, "sync WAL compact temp failed: " + e.ToString()))
+			}
+		}
+		tmp.Close()
+		// Close existing handle before atomic Rename so Windows CI never fails on open file replace.
+		f.Close()
+		match fs.Rename(tmpPath, (*st).path) {
+			.Ok(_) => {}
+			.Err(e) => {
+				(*st).closed = true
+				_ = fs.Remove(tmpPath)
+				return .Err(StorageError.New(.Io, "rename compacted WAL failed: " + e.ToString()))
+			}
+		}
+		var reopened = match OpenOrCreatePageFile((*st).path) {
+			.Ok(rf) => rf
+			.Err(e) => {
+				(*st).closed = true
+				return .Err(e)
+			}
+		}
+		match reopened.Seek(io.SeekFrom.Start(newBytes)) {
+			.Ok(_) => {}
+			.Err(e) => {
+				reopened.Close()
+				(*st).closed = true
+				return .Err(StorageError.New(.Io, "seek compacted WAL end failed: " + e.ToString()))
+			}
+		}
+		(*st).file = reopened
+		(*st).bytesWritten = newBytes
+		if checkpointLsn >= (*st).nextLsn {
+			(*st).nextLsn = checkpointLsn + 1u64
+		}
+		.Ok(dropped)
+	}
+
 	/// Closes the WAL file handle idempotently.
 	pub fun Close(self) -> Unit ! StorageError {
 		self.lock.Lock()
@@ -224,6 +320,7 @@ def WalWriter {
 		if !(*self.state).closed {
 			var f = (*self.state).file
 			f.Close()
+			(*self.state).file = f
 			(*self.state).closed = true
 		}
 		.Ok(.())

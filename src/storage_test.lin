@@ -766,3 +766,187 @@ pub fun TestPageCacheConcurrentRace(t: ^testing.Test) {
 	let st = pool.Stats()
 	t.Assert(st.hits > 0 && st.evictions > 0, "expected concurrent hits and evictions")
 }
+
+@Test
+pub fun TestWalExhaustiveTornWriteAndBitFlipEverySection(t: ^testing.Test) {
+	// 1. Build a multi-record WAL with odd/prime payload sizes and record exact frame offsets.
+	var wal = match WalMemoryLog.New(65536) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let sizes: List[I64] = [0, 7, 31, 127, 257]
+	let payloads: List[List[U8]] = []
+	let frameOffsets: List[I64] = []
+	var i: I64 = 0
+	for i < sizes.Len() {
+		frameOffsets.Push(wal.Bytes().Len())
+		let p = MakePattern(sizes[i], i * 11 + 5)
+		payloads.Push(p)
+		let lsn = match wal.Append(p.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Equal(lsn as I64, i + 1)
+		i += 1
+	}
+	let prefixLen = wal.Bytes().Len()
+	frameOffsets.Push(prefixLen)
+
+	// 2. Append a 6th record into a separate buffer and simulate torn-write truncation at
+	//    EVERY single byte offset (magic 0..3, LSN 4..11, payloadLen 12..15, CRC32C 16..19,
+	//    and payload 20..frameLen-1)!
+	let sixthPayload = MakePattern(43, 97)
+	let sixthFrame = List[U8].WithCapacity(WAL_HEADER_LEN + 43)
+	match EncodeWalFrameInto(sixthFrame, 6u64, sixthPayload.AsSlice(), 65536) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var cut: I64 = 1
+	for cut < sixthFrame.Len() {
+		let torn = List[U8].WithCapacity(prefixLen + cut)
+		torn.AppendSlice(wal.Bytes())
+		torn.AppendSlice(sixthFrame.AsSlice()[0..cut])
+		let r = match RecoverWalBytes(torn.AsSlice(), 65536) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Equal(r.records.Len(), 5, "torn cut=" + cut.ToString())
+		t.Equal(r.lastLsn as I64, 5)
+		t.Equal(r.validBytes, prefixLen)
+		t.Assert(r.truncatedTail, "expected truncatedTail=true for cut=" + cut.ToString())
+		t.Equal(r.corruptOffset, -1)
+		// Verify every committed prefix record is byte-exact.
+		var k: I64 = 0
+		for k < 5 {
+			t.Equal(r.records[k].lsn as I64, k + 1)
+			t.Equal(CompareBytes(r.records[k].payload.AsSlice(), payloads[k].AsSlice()), 0)
+			k += 1
+		}
+		cut += 1
+	}
+
+	// 3. Mid-log torn truncation inside frame 3 (offsets inside header, CRC32C, and payload).
+	let f2Start = frameOffsets[2]
+	let midCuts: List[I64] = [1, 4, 12, 16, 19, 20, 25, 40]
+	i = 0
+	for i < midCuts.Len() {
+		let truncLen = f2Start + midCuts[i]
+		let r = match RecoverWalBytes(wal.Bytes()[0..truncLen], 65536) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Equal(r.records.Len(), 2)
+		t.Equal(r.lastLsn as I64, 2)
+		t.Equal(r.validBytes, f2Start)
+		t.Assert(r.truncatedTail, "expected truncatedTail=true on mid-log truncation")
+		t.Equal(r.corruptOffset, -1)
+		i += 1
+	}
+
+	// 4. 1-bit corruption in EVERY section of frame 4 (index 3, out of 5 frames):
+	//    magic [0..3], LSN [4..11], payloadLen [12..15], CRC32C [16..19], payload [first, mid, last].
+	let f3Start = frameOffsets[3]
+	let f3Len = frameOffsets[4] - f3Start
+	let fullBytes = wal.Bytes()
+	let flipOffsets: List[I64] = [
+		0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, WAL_HEADER_LEN,
+		WAL_HEADER_LEN + 63, f3Len - 1,
+	]
+	i = 0
+	for i < flipOffsets.Len() {
+		let rel = flipOffsets[i]
+		let corrupted = List[U8].WithCapacity(fullBytes.Len())
+		corrupted.AppendSlice(fullBytes)
+		corrupted[f3Start + rel] = corrupted[f3Start + rel] ^ 0x01u8
+		let r = match RecoverWalBytes(corrupted.AsSlice(), 65536) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		// Fail-closed: MUST return ONLY intact committed prefix records 1..3!
+		t.Equal(r.records.Len(), 3, "bit-flip at rel=" + rel.ToString())
+		t.Equal(r.lastLsn as I64, 3)
+		t.Equal(r.validBytes, f3Start)
+		// Flipping a payloadLen bit can make payloadLen exceed remaining bytes (truncatedTail)
+		// or fail maxRecordBytes/CRC check (corruptOffset == f3Start); both stop cleanly at f3Start.
+		t.Assert(
+			r.corruptOffset == f3Start || r.truncatedTail,
+			"expected clean fail-closed detection at rel=" + rel.ToString(),
+		)
+		var k: I64 = 0
+		for k < 3 {
+			t.Equal(r.records[k].lsn as I64, k + 1)
+			t.Equal(CompareBytes(r.records[k].payload.AsSlice(), payloads[k].AsSlice()), 0)
+			k += 1
+		}
+		i += 1
+	}
+
+	// 5. WalMemoryLog.CompactUpTo: partial compaction + full checkpoint truncation + monotonic LSN.
+	let dropped1 = match wal.CompactUpTo(3u64) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(dropped1, 3)
+	let recAfterCompact = match wal.Recover() {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(recAfterCompact.records.Len(), 2)
+	t.Equal(recAfterCompact.records[0].lsn as I64, 4)
+	t.Equal(recAfterCompact.records[1].lsn as I64, 5)
+	t.Equal(CompareBytes(recAfterCompact.records[0].payload.AsSlice(), payloads[3].AsSlice()), 0)
+	t.Equal(CompareBytes(recAfterCompact.records[1].payload.AsSlice(), payloads[4].AsSlice()), 0)
+
+	// Continued append after compaction preserves strictly monotonic LSN 6.
+	let lsn6 = match wal.Append(sixthPayload.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(lsn6 as I64, 6)
+
+	// Full checkpoint truncation drops all remaining records and keeps nextLsn >= 7.
+	let dropped2 = match wal.CompactUpTo(6u64) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(dropped2, 3)
+	t.Equal(wal.Bytes().Len(), 0)
+	let lsn7 = match wal.Append("post-checkpoint".Bytes()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(lsn7 as I64, 7)
+}
