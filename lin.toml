@@ -1,6 +1,6 @@
 [package]
 name = "storage"
-version = "0.1.2"
+version = "0.1.3"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin zero-dependency storage engine foundation: PageIo/BlockStore DIP traits, 4KB/8KB Clock page cache, CRC32C WAL & crash recovery, flat zero-GC ByteArena, and immutable sorted Segment/Compaction."
