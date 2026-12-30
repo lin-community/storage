@@ -21,6 +21,7 @@ pub fun CopySliceIntoList(dst: List[U8], dstOff: I64, src: Slice[U8], srcOff: I6
 	// duration of `mem.Copy`.
 	fixed (dst) {
 		fixed (src) {
+			// SAFETY: overflow-safe bounds checks above confirm `dstOff + n <= dst.Len()` and `srcOff + n <= src.Len()`; both pinned by `fixed`.
 			unsafe {
 				mem.Copy(dst.AsPtr() + dstOff, src.AsPtr() + srcOff, n)
 			}

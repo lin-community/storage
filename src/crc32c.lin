@@ -370,34 +370,38 @@ fun Crc32cUpdateSoftware(crc: U32, data: Slice[U8]) -> U32 {
 	// and every table index is masked by `0xFF` so offsets lie strictly within `[0, 2048)`.
 	fixed (data) {
 		fixed (tbl) {
-			let p = unsafe { data.AsPtr() }
-			let t0 = unsafe { tbl.AsPtr() }
-			let t1 = unsafe { t0 + 256 }
-			let t2 = unsafe { t0 + 512 }
-			let t3 = unsafe { t0 + 768 }
-			let t4 = unsafe { t0 + 1024 }
-			let t5 = unsafe { t0 + 1280 }
-			let t6 = unsafe { t0 + 1536 }
-			let t7 = unsafe { t0 + 1792 }
-			for n - i >= 8 {
-				let w = unsafe { mem.ReadUnaligned[U64]((p + i) as *U64) }
-				let lo = (w as U32) ^ c
-				let hi = (w >> 32u64) as U32
-				let x0 = unsafe { *(t7 + (lo & 0xFFu32) as I64) }
-				let x1 = unsafe { *(t6 + ((lo >> 8u32) & 0xFFu32) as I64) }
-				let x2 = unsafe { *(t5 + ((lo >> 16u32) & 0xFFu32) as I64) }
-				let x3 = unsafe { *(t4 + ((lo >> 24u32) & 0xFFu32) as I64) }
-				let x4 = unsafe { *(t3 + (hi & 0xFFu32) as I64) }
-				let x5 = unsafe { *(t2 + ((hi >> 8u32) & 0xFFu32) as I64) }
-				let x6 = unsafe { *(t1 + ((hi >> 16u32) & 0xFFu32) as I64) }
-				let x7 = unsafe { *(t0 + ((hi >> 24u32) & 0xFFu32) as I64) }
-				c = x0 ^ x1 ^ (x2 ^ x3) ^ (x4 ^ x5 ^ (x6 ^ x7))
-				i += 8
-			}
-			for i < n {
-				let b = unsafe { *(p + i) }
-				c = unsafe { *(t0 + ((c ^ (b as U32)) & 0xFFu32) as I64) } ^ (c >> 8u32)
-				i += 1
+			// SAFETY: `data` and `tbl` are pinned by `fixed`; `n - i >= 8` ensures 8 readable bytes
+			// at `p + i` (`ReadUnaligned[U64]` handles alignment), and `& 0xFF` keeps all table reads in `[0, 2048)`.
+			unsafe {
+				let p = data.AsPtr()
+				let t0 = tbl.AsPtr()
+				let t1 = t0 + 256
+				let t2 = t0 + 512
+				let t3 = t0 + 768
+				let t4 = t0 + 1024
+				let t5 = t0 + 1280
+				let t6 = t0 + 1536
+				let t7 = t0 + 1792
+				for n - i >= 8 {
+					let w = mem.ReadUnaligned[U64]((p + i) as *U64)
+					let lo = (w as U32) ^ c
+					let hi = (w >> 32u64) as U32
+					let x0 = *(t7 + (lo & 0xFFu32) as I64)
+					let x1 = *(t6 + ((lo >> 8u32) & 0xFFu32) as I64)
+					let x2 = *(t5 + ((lo >> 16u32) & 0xFFu32) as I64)
+					let x3 = *(t4 + ((lo >> 24u32) & 0xFFu32) as I64)
+					let x4 = *(t3 + (hi & 0xFFu32) as I64)
+					let x5 = *(t2 + ((hi >> 8u32) & 0xFFu32) as I64)
+					let x6 = *(t1 + ((hi >> 16u32) & 0xFFu32) as I64)
+					let x7 = *(t0 + ((hi >> 24u32) & 0xFFu32) as I64)
+					c = x0 ^ x1 ^ (x2 ^ x3) ^ (x4 ^ x5 ^ (x6 ^ x7))
+					i += 8
+				}
+				for i < n {
+					let b = *(p + i)
+					c = *(t0 + ((c ^ (b as U32)) & 0xFFu32) as I64) ^ (c >> 8u32)
+					i += 1
+				}
 			}
 		}
 	}
