@@ -38,9 +38,8 @@ pub fun ZeroListRange(dst: List[U8], dstOff: I64, n: I64) {
 	if dstOff < 0 || dst.Len() - dstOff < n {
 		return
 	}
-	// SAFETY: Overflow-safe subtraction confirms `dstOff + n <= dst.Len()`,
-	// and `fixed (dst)` pins the backing buffer during `mem.Set`.
 	fixed (dst) {
+		// SAFETY: Overflow-safe subtraction confirms `dstOff + n <= dst.Len()`, and `fixed (dst)` pins the backing buffer during `mem.Set`.
 		unsafe {
 			mem.Set(dst.AsPtr() + dstOff, 0u8, n)
 		}
@@ -122,14 +121,14 @@ pub trait BlockStore {
 
 @When(BuildTarget.HAS_THREADS)
 struct KitLock {
-	ch: Channel[Bool]
+	ch: Channel[Unit]
 }
 
 @When(BuildTarget.HAS_THREADS)
 def KitLock {
 	fun New() -> KitLock {
-		let ch: Channel[Bool] = Channel[Bool].New(1)
-		_ = ch.TrySend(true)
+		let ch: Channel[Unit] = Channel[Unit].New(1)
+		_ = ch.TrySend(.())
 		KitLock{ ch: ch }
 	}
 
@@ -140,7 +139,7 @@ def KitLock {
 
 	fun Unlock(self) {
 		let ch = self.ch
-		_ = ch.TrySend(true)
+		_ = ch.TrySend(.())
 	}
 }
 

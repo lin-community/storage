@@ -53,14 +53,21 @@ jobs:
         run: lin fmt --check .
 
       - name: Type check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
 
       - name: Run tests
         run: lin test --no-cache -v .
 
+      - name: Run tests (opt speed)
+        run: lin test --no-cache --opt speed -v .
+
       - name: Run tests with race detector
         if: runner.os == 'Linux'
         run: lin test --no-cache --race -v .
+
+      - name: Run tests with UBSan
+        if: runner.os == 'Linux'
+        run: lin test --no-cache --ubsan -v .
 
       - name: Pure-Lin boundary & SAFETY scan
         if: runner.os == 'Linux'
@@ -151,7 +158,6 @@ jobs:
           python3 - <<'PY'
           import pathlib, sys
           ALLOWLIST = {
-              "src/page_cache.lin": 781,
               "src/storage_fs_test.lin": 612,
               "src/storage_test.lin": 1242,
           }

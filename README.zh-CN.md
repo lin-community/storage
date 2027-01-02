@@ -25,15 +25,17 @@
   - 严格升序键值写入与 `Tombstone` 删除标记、尾部稀疏索引与 32 字节双 CRC32C Footer（`"LSEG"`）。
   - 稀疏二分零分配点查（`Get`）及按「新→旧」优先级多路归并压缩（可选清除或保留 `Tombstone`）。
 
-## 实测基准（`lin bench --samples 5`，`aarch64-macos`）
+## 实测基准（`Lin 0.22.0`，`lin bench --opt speed --time 100ms --samples 3`，`aarch64-macos`）
 
 | 基准项 | 中位数 | 吞吐 | B/op | allocs/op |
 |---|---:|---:|---:|---:|
-| `BenchCrc32c64KB` | `76.8 us` | `814.1 MB/s` | `0 B` | `0` |
-| `BenchPageCacheHit4KB` | `205.8 ns` | `18.54 GB/s` | `0 B` | `0` |
-| `BenchWalAppendBatch4KB` | `7.3 us` | `535.4 MB/s` | `0 B` | `0` |
-| `BenchSegmentLookup`（1,000 条） | `680.5 ns` | — | `0 B` | `0` |
-| `BenchByteArenaAlloc1k`（1,000 × 32B） | `27.7 us` | `1.07 GB/s` | `0 B` | `0` |
+| `BenchCrc32c64KB` | `5.6 us` | `10.99 GB/s` | `0 B` | `0` |
+| `BenchPageCacheHit4KB` | `194.8 ns` | `19.58 GB/s` | `0 B` | `0` |
+| `BenchPageCacheZeroCopyRead4KB` | `137.8 ns` | `27.68 GB/s` | `0 B` | `0` |
+| `BenchPageCacheZeroCopyWriteDeferredSeal4KB` | `161.5 ns` | `23.61 GB/s` | `16 B` | `1` |
+| `BenchWalAppendBatch4KB` | `3.2 us` | `1.19 GB/s` | `0 B` | `0` |
+| `BenchSegmentLookup`（1,000 条） | `532.0 ns` | — | `0 B` | `0` |
+| `BenchByteArenaAlloc1k`（1,000 × 32B） | `29.1 us` | `1.02 GB/s` | `0 B` | `0` |
 
 ## 许可证
 

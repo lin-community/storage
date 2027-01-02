@@ -39,15 +39,17 @@ try pool.Unpin(h.pageId, true)
 try pool.FlushAll()
 ```
 
-## Benchmarks (`lin bench --samples 5`, `aarch64-macos`)
+## Benchmarks (`Lin 0.22.0`, `lin bench --opt speed --time 100ms --samples 3`, `aarch64-macos`)
 
 | Benchmark | Median | Throughput | B/op | allocs/op |
 |---|---:|---:|---:|---:|
-| `BenchCrc32c64KB` | `76.8 us` | `814.1 MB/s` | `0 B` | `0` |
-| `BenchPageCacheHit4KB` | `205.8 ns` | `18.54 GB/s` | `0 B` | `0` |
-| `BenchWalAppendBatch4KB` | `7.3 us` | `535.4 MB/s` | `0 B` | `0` |
-| `BenchSegmentLookup` (1,000 keys) | `680.5 ns` | — | `0 B` | `0` |
-| `BenchByteArenaAlloc1k` (1,000 × 32B) | `27.7 us` | `1.07 GB/s` | `0 B` | `0` |
+| `BenchCrc32c64KB` | `5.6 us` | `10.99 GB/s` | `0 B` | `0` |
+| `BenchPageCacheHit4KB` | `194.8 ns` | `19.58 GB/s` | `0 B` | `0` |
+| `BenchPageCacheZeroCopyRead4KB` | `137.8 ns` | `27.68 GB/s` | `0 B` | `0` |
+| `BenchPageCacheZeroCopyWriteDeferredSeal4KB` | `161.5 ns` | `23.61 GB/s` | `16 B` | `1` |
+| `BenchWalAppendBatch4KB` | `3.2 us` | `1.19 GB/s` | `0 B` | `0` |
+| `BenchSegmentLookup` (1,000 keys) | `532.0 ns` | — | `0 B` | `0` |
+| `BenchByteArenaAlloc1k` (1,000 × 32B) | `29.1 us` | `1.02 GB/s` | `0 B` | `0` |
 
 ## License
 
