@@ -1,0 +1,51 @@
+# storage (lin-community/storage) — v0.1.5
+
+> Pure-Lin, zero-dependency storage engine foundation (`Lin >= 0.22.0`): `PageIo`/`BlockStore` DIP traits, 4KB/8KB flat-buffer Clock `PageCache[P]`, `@NoGC` Castagnoli CRC32C, `"LWAL"` CRC32C WAL & crash recovery, flat zero-GC `ByteArena`, and `"LSEG"` immutable sorted KV segments with K-way compaction.
+
+- Repository: https://github.com/lin-community/storage
+- License: Apache-2.0
+- External Dependencies: none (`0` deps, `[pure]`)
+- Docs: `README.md`, `README.zh-CN.md`, `docs/ARCHITECTURE.md`, `docs/ROADMAP.md`
+
+## Installation (`lin.toml`)
+
+```toml
+[dependencies]
+"lin-community/storage" = "0.1.5"
+```
+
+## Core Public APIs (`import storage`)
+
+- **Constants & Errors**: `PAGE_SIZE_4K` (`4096`), `PAGE_SIZE_8K` (`8192`), `MIN_PAGE_SIZE`, `MAX_PAGE_SIZE`, `MAX_POOL_FRAMES`, `DEFAULT_MAX_WAL_RECORD_BYTES` (`16 MiB`), `DEFAULT_MAX_SEGMENT_ENTRY_BYTES` (`16 MiB`), `StorageError`, `StorageErrorKind`, `ValidatePageSize`, `PathHasNul`.
+- **DIP Traits & I/O**: `PageIo`, `BlockStore`, `MemPageIo` (with `InjectShortWrite`, `CorruptByte`, `TruncateRawBytes`, `FailNextSync`), `MemBlockStore`, `FilePageIo` (`@file:When(BuildTarget.HAS_FS)`).
+- **Page Cache**: `PageCache[P]` (`New`, `NewPage`, `FetchPage`, `Pin`/`Unpin`, `WriteFrameAt`, `FlushPage`, `FlushAll`, `Evict`).
+- **CRC32C & WAL**: `Crc32c*`, `WAL_HEADER_LEN` (`20`), `WalRecord`, `WalRecovery`, `ComputeWalFrameCrc`, `EncodeWalFrameInto`, `RecoverWalBytes`, `WalMemoryLog`, `WalWriter`, `RecoverAndTruncateWalFile` (`HAS_FS`).
+- **Arena & Segments**: `ByteArena` (`DEFAULT_ARENA_CHUNK_BYTES=64 KiB`, `DEFAULT_ARENA_MAX_BYTES=256 MiB`, `Reset`), `ArenaSlice`, `SegmentWriter`, `SegmentReader` (`Get`), `CompactSegments`.
+
+## Quick Start
+
+```lin
+import storage
+
+let mem = try storage.MemPageIo.New(storage.PAGE_SIZE_4K)
+let pool = try storage.PageCache.New(mem, 64)
+let h = try pool.NewPage()
+try pool.WriteFrameAt(h.frameId, 0, "hello-storage".Bytes())
+try pool.Unpin(h.pageId, true)
+try pool.FlushAll()
+```
+
+## Verified Benchmarks (`v0.1.5`, `Lin 0.22.0 --opt speed`, `aarch64-macos`)
+
+- `BenchCrc32c64KB`: `5.6 us` (`10.99 GB/s`, `0 B / 0a`)
+- `BenchPageCacheZeroCopyRead4KB`: `137.8 ns` (`27.68 GB/s`, `0 B / 0a`)
+- `BenchPageCacheHit4KB`: `194.8 ns` (`19.58 GB/s`, `0 B / 0a`)
+- `BenchWalAppendBatch4KB`: `3.2 us` (`1.19 GB/s`, `0 B / 0a`)
+- `BenchSegmentLookup` (1,000 keys): `532.0 ns` (`0 B / 0a`)
+- `BenchByteArenaAlloc1k`: `29.1 us` (`1.02 GB/s`, `0 B / 0a`)
+
+## Honest Limitations
+
+- Storage foundation only (no SQL parser, B+Tree, or MVCC layer; see `lin-community/lindb`).
+- Castagnoli CRC32C is strictly for public storage integrity framing, not cryptographic authentication.
+- No OS-specific `io_uring` or `O_DIRECT` FFI bindings.
